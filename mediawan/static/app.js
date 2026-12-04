@@ -1402,7 +1402,9 @@
     // Play uses the quality last played for this title (it changes after the player closes).
     if (state.played !== t.quality && t.quality) state.quality = t.quality;
     state.played = t.quality;
-    var playable = !!t.playable && (!show || t.episodes.length);
+    // A film the library holds plays from there: no torrent is prepared for it.
+    var held = !show && t.library;
+    var playable = !!held || !!t.playable && (!show || t.episodes.length);
     var resume = next.position > 5;
     var playLabel = (resume ? "Resume" : "Play") + (show ? " " + watchLabel({ kind: "show", season: next.season, episode: next.episode }) : "");
     var meta = [show && t.release_info ? esc(t.release_info) : t.year ? esc(t.year) : "", t.runtime ? esc(t.runtime) : "",
@@ -1410,9 +1412,10 @@
       show && seasons.length ? plural(seasons.length, "season") : "",
       show && t.status ? esc(t.status) : ""].filter(Boolean);
     var actions = !playable ? "" : '<button class="primary" id="play" data-autofocus>' + icon("play") + esc(playLabel) + "</button>" +
-      '<button class="dd" id="source" aria-haspopup="menu">' + sourceLabel(state, null) + icon("down") + "</button>" +
-      (resume ? iconButton("restart", "restart", "Play from the start") : "") + '<button id="versions">' + icon("sliders") + "Versions</button>" +
-      (!show && t.can_download ? '<button id="dl-movie">' + icon("download") + "Download</button>" : "");
+      (held ? "" : '<button class="dd" id="source" aria-haspopup="menu">' + sourceLabel(state, null) + icon("down") + "</button>") +
+      (resume ? iconButton("restart", "restart", "Play from the start") : "") +
+      (t.playable ? '<button id="versions">' + icon("sliders") + "Versions</button>" : "") +
+      (!show && !held && t.can_download ? '<button id="dl-movie">' + icon("download") + "Download</button>" : "");
     var body = '<div id="versions-box"></div>';
     if (show && t.episodes.length) {
       body += '<div class="section-h"><h2>Episodes</h2></div><div class="season-bar"><div class="tabs" id="seasons" data-row>' + seasons.map(function (s) {
@@ -1425,6 +1428,7 @@
       .concat(director.map(function (n) { return { name: n, role: "Director" }; }))
       .concat(writer.filter(function (n) { return director.indexOf(n) < 0; }).map(function (n) { return { name: n, role: "Writer" }; })));
     var note = show && !t.episodes.length ? "Not out yet."
+      : held ? "Plays from your library." + (t.playable ? " Versions lists the releases that can be streamed instead." : "")
       : t.playable ? "Streams over BitTorrent through the VPN while it downloads."
       : "Playing this needs the torrent engine (TORRENT_URL).";
     if (!paint(view, detailHtml({ name: t.name, poster: t.poster, background: t.background || t.poster, meta: meta,
@@ -1436,6 +1440,10 @@
     bindDetail();
 
     function play(season, episode, extra) {
+      if (held && !(extra && extra.release)) { // the library's copy, unless a release was picked by hand
+        Player.open({ item_id: held.item_id, title_id: held.title_id, start: extra && extra.start });
+        return;
+      }
       if (!t.playable) return;
       var u = { kind: t.kind, id: t.id, season: season, episode: episode, quality: state.quality || 0 };
       if (extra && extra.release) u.release = extra.release;
@@ -1474,7 +1482,8 @@
         drawSource(null);
       });
     }
-    if (playable) loadOptions();
+    if (held) { warmStop(); $("#source-line").innerHTML = '<i class="sl-dot ok"></i><span>In your library</span>'; }
+    else if (playable) loadOptions();
     if ($("#source")) $("#source").onclick = function () {
       var anchor = this;
       sourceMenu(anchor, state, options, function (quality) {
@@ -1537,12 +1546,12 @@
       var label = QUALITY_NAMES[state.quality] || "";
       api("/api/torrent/releases/" + path + "?season=" + next.season + "&episode=" + next.episode + "&quality=" + (state.quality || 0)).then(function (data) {
         if (!box.isConnected) return;
-        box.innerHTML = '<div class="box"><h3 style="margin-top:0">Versions · ' + esc(label) + " torrents</h3>" + (data.releases.length
+        box.innerHTML = '<div class="box"><h3 style="margin-top:0">Versions · ' + esc(label ? label + " torrents" : "Torrents") + "</h3>" + (data.releases.length
           ? '<div class="versions">' + data.releases.map(function (r, i) {
             var tags = r.tags.concat(filterTags(r)).map(function (x) { return '<span class="tag">' + esc(x) + "</span>"; }).join("");
             return '<button data-i="' + i + '" title="' + esc(r.why.join("\n")) + '">' + tags + "<span>" + esc(r.name) + "</span><span>" +
               [r.size ? size(r.size) : "", r.seeders != null ? plural(r.seeders, "seeder") : ""].filter(Boolean).join(" · ") + "</span></button>";
-          }).join("") + "</div>" : '<p class="empty small">No ' + esc(label) + " release passes the checks.</p>") + "</div>";
+          }).join("") + "</div>" : '<p class="empty small">No ' + esc(label ? label + " " : "") + "release passes the checks.</p>") + "</div>";
         $$("button", box).forEach(function (b) {
           b.onclick = function () { play(next.season, next.episode, { release: data.releases[+b.getAttribute("data-i")].hash }); };
         });

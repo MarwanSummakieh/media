@@ -324,6 +324,9 @@ def create_app(
     @app.get("/api/home")
     def home(request: Request, user=Depends(current_user)):
         s = st(request)
+        # A film streamed earlier that the library now holds continues from the library: its
+        # place is carried over, and it leaves the online rail for the library's own.
+        held = s.library.adopt_streamed(user["id"])
         rails = s.library.home(user["id"])
         if config.online_anime:
             anime = s.online.continue_watching(user["id"])
@@ -332,7 +335,11 @@ def create_app(
                 rails.insert(
                     at, {"id": "online", "name": "Continue Watching · Anime", "items": anime}
                 )
-        watching = s.catalog.continue_watching(user["id"])
+        watching = [
+            c
+            for c in s.catalog.continue_watching(user["id"])
+            if not (c["kind"] == "movie" and c["id"] in held)
+        ]
         if watching:
             at = sum(1 for r in rails if r["id"] in ("continue", "next"))
             rails.insert(
@@ -1045,6 +1052,17 @@ def create_app(
 
         found["episodes"] = [{**e, **seen(e["season"], e["episode"])} for e in found["episodes"]]
         found["next"] = catalog.next_up(found, watched)
+        # A film the library holds plays from there, at the place the viewer left the stream.
+        library = st(request).library
+        copy = library.movie_item(imdb_id) if kind == "movie" else None
+        if copy:
+            library.adopt_progress(user["id"], copy["item_id"], watched.get((0, 0)))
+            found["library"] = copy
+            found["next"] = {
+                "season": 0,
+                "episode": 0,
+                "position": library.resume_position(user["id"], copy["item_id"]),
+            }
         found["playable"] = st(request).torrents.enabled
         # Downloads: TV shows (by season) and movies, for administrators (they write to the library).
         found["can_download"] = user["role"] == "admin" and st(request).downloads.can_download(kind)
@@ -1134,6 +1152,7 @@ def create_app(
         if stream.intent != "play":
             stream.intent = "play"
             torrents._play_mode(stream)
+        stream.timings.setdefault("played", time.time())
         title, season, episode = stream.title, stream.season, stream.episode
         info = stream.info
         prefs = s.library.preferences(user["id"])
@@ -1254,7 +1273,9 @@ def create_app(
             s.sessions.get(str(body["session"]))  # keeps the HLS session alive while paused
         if body.get("stream"):
             try:
-                s.torrents.get(user["id"], str(body["stream"]))  # and the torrent
+                stream = s.torrents.get(user["id"], str(body["stream"]))  # and the torrent
+                # A film watched for a few minutes is saved into the library (downloads.py).
+                s.downloads.keep(user["id"], stream)
             except TorrentError:
                 pass
         return s.catalog.progress(user["id"], body)

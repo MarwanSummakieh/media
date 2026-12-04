@@ -130,8 +130,10 @@ class Sidecar:
     def select(self, info_hash: str, index, name: str, mode: str) -> dict:
         return self._call("POST", f"/v1/torrents/{info_hash}/files", {"index": index, "name": name, "mode": mode})
 
-    def mode(self, info_hash: str, index: int, mode: str) -> dict:
-        return self._call("POST", f"/v1/torrents/{info_hash}/files/{index}/mode", {"mode": mode})
+    def mode(self, info_hash: str, index: int, mode: str, handback: bool = False) -> dict:
+        """handback: a download giving its file back to a stream (see torrentd's set_mode)."""
+        body = {"mode": mode, "handback": True} if handback else {"mode": mode}
+        return self._call("POST", f"/v1/torrents/{info_hash}/files/{index}/mode", body)
 
     def hint(self, info_hash: str, index: int, position: int) -> dict:
         return self._call("POST", f"/v1/torrents/{info_hash}/files/{index}/hint", {"position": position})
@@ -203,6 +205,7 @@ class Stream:
     filter: dict = field(default_factory=dict)
     wanted: list = field(default_factory=list)
     subtitles: bool | None = None
+    kept: bool = False  # downloads.py has been asked to save this film into the library
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
@@ -995,6 +998,22 @@ class Torrents:
             if attempt.added and attempt.hash not in used:
                 attempt.added = False
                 threading.Thread(target=self.sidecar.remove, args=(attempt.hash,), daemon=True).start()
+
+    def let_go(self, info_hash: str, index: int):
+        """A library download is done with a file. A stream still on that file keeps it (the
+        engine would otherwise end the stream with it); with nobody watching, the engine drops it."""
+        watching = [
+            s for s in list(self.streams.values())
+            if s.live() and s.chosen and s.file and s.chosen.hash == info_hash and s.file["index"] == index
+        ]  # fmt: skip
+        if watching:
+            mode = "play" if any(s.intent == "play" for s in watching) else "prepare"
+            try:
+                self.sidecar.mode(info_hash, index, mode, handback=True)
+                return
+            except TorrentError as error:
+                log.warning("Could not hand %s back to its stream: %s", info_hash[:8], error)
+        self.sidecar.unselect(info_hash, index)
 
     def close(self, stream: Stream, reason: str = "Stopped"):
         with self.lock:

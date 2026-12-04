@@ -12,7 +12,7 @@ because other containers share the VPN's network:
   POST   /v1/torrents                        {hash, trackers}     join a swarm (metadata only)
   GET    /v1/torrents/<hash>                                      status: peers, speed, files
   POST   /v1/torrents/<hash>/files           {index, name, mode}  choose the file to stream
-  POST   /v1/torrents/<hash>/files/<i>/mode  {mode}               prepare -> play, or download
+  POST   /v1/torrents/<hash>/files/<i>/mode  {mode, handback}     prepare -> play, or download
   DELETE /v1/torrents/<hash>/files/<i>                            stop wanting one file
   POST   /v1/torrents/<hash>/files/<i>/hint  {position}           warm a resume point (bytes)
   DELETE /v1/torrents/<hash>                                      leave and delete the data
@@ -31,8 +31,10 @@ it sits idle, and whenever the disk runs low.
 
 A file in "download" mode (season downloads, downloads.py) is fetched whole, in order. It keeps its
 torrent from going idle, and a plain DELETE (a stream that used the same torrent ending) leaves
-it in place; the app copies the finished file out and then deletes that one file. Losing the
-tunnel or running out of disk still drops everything.
+it in place; the app copies the finished file out and then deletes that one file. A stream
+asking to play such a file does not take it out of download mode: only the download does, with
+`handback`, when a viewer is still watching the file it has finished with. Losing the tunnel or
+running out of disk still drops everything.
 """
 
 import hmac
@@ -622,11 +624,14 @@ class Engine:
         self.reprioritize(torrent)
         return sel
 
-    def set_mode(self, torrent: Torrent, index: int, mode: str):
+    def set_mode(self, torrent: Torrent, index: int, mode: str, handback: bool = False):
+        """A file being downloaded stays so when a stream asks to play it, or the stream ending
+        would take the download with it. Only the download gives the file back (`handback`)."""
         sel = torrent.selected.get(index)
         if not sel:
             raise Refused(404, "gone", "That file is not selected")
-        sel.mode = mode if mode in ("play", "download") else "prepare"
+        if sel.mode != "download" or mode == "download" or handback:
+            sel.mode = mode if mode in ("play", "download") else "prepare"
         torrent.touch()
         self.reprioritize(torrent)
 
@@ -652,14 +657,32 @@ class Engine:
             if sel.mode != "download":
                 self.unselect(torrent, index)
 
-    def _ensure_space(self, torrent: Torrent, size: int):
-        def committed():
-            return sum(s.size for t in self.torrents.values() for s in t.selected.values())
+    def _owed(self) -> int:
+        """Bytes the files being downloaded still have to fetch."""
+        total = 0
+        for torrent in list(self.torrents.values()):
+            wanted = [s for s in torrent.selected.values() if s.mode == "download"]
+            if not wanted:
+                continue
+            try:
+                progress = torrent.handle.file_progress(self.lt.torrent_handle.piece_granularity)
+            except Exception:  # noqa: BLE001 - a torrent removed meanwhile
+                progress = []
+            total += sum(max(0, s.size - (progress[s.index] if s.index < len(progress) else 0)) for s in wanted)
+        return total
 
+    def _ensure_space(self, torrent: Torrent, size: int):
+        # The cap is for streams. A file being downloaded is on its way out of the cache (the app
+        # copies it into the library), so it does not keep a viewer from starting something
+        # else; what it still has to fetch is counted against the disk instead.
+        def committed():
+            return sum(s.size for t in self.torrents.values() for s in t.selected.values() if s.mode != "download")
+
+        owed = self._owed()
         while True:
             free = self.free_bytes()
             fits_cache = committed() + size <= self.settings.cache_bytes
-            fits_disk = free is None or free - size >= self.settings.min_free_bytes
+            fits_disk = free is None or free - size - owed >= self.settings.min_free_bytes
             if fits_cache and fits_disk:
                 return
             idle = [t for t in self.torrents.values() if t is not torrent and not t.busy() and t.selected]
@@ -940,7 +963,8 @@ def make_handler(engine: Engine, settings: Settings):
                     )
                     return self._json(200, {"index": sel.index, "path": sel.path, "size": sel.size, "url": sel.url()})
                 if len(parts) == 5 and parts[2] == "files" and parts[4] == "mode" and method == "POST":
-                    engine.set_mode(torrent, int(parts[3]), str(self._body().get("mode") or "prepare"))
+                    body = self._body()
+                    engine.set_mode(torrent, int(parts[3]), str(body.get("mode") or "prepare"), bool(body.get("handback")))
                     return self._json(200, {"ok": True})
                 if len(parts) == 5 and parts[2] == "files" and parts[4] == "hint" and method == "POST":
                     sel = torrent.selected.get(int(parts[3]))

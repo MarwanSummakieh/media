@@ -51,7 +51,7 @@ class FakeSidecar:
         path = swarm.get("path", name or "video.mkv")
         return {"index": 0, "path": path, "size": swarm.get("size", GiB), "url": f"/file/{info_hash}/{path}"}
 
-    def mode(self, info_hash, index, mode):
+    def mode(self, info_hash, index, mode, handback=False):
         self.modes.append((info_hash, mode))
 
     def hint(self, info_hash, index, position):

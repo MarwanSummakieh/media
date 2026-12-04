@@ -61,6 +61,12 @@ kept on the `backup/v2-before-rebuild` branch.
   Mediawan writes to your media. Releases are chosen exactly as for streaming, including the
   older-series rules (720p or SD when nothing sound exists at 1080p), wrong-film checks, and the
   streaming filter. Progress, cancel and retry are under Admin > Downloads.
+- **A film you stream is kept**: once a film has been streaming for three minutes it is saved
+  into the Movies folder from the release being watched, without downloading anything twice
+  and without interrupting the stream (it shows under Admin > Downloads, where it can be
+  cancelled). From then on its page plays the library's copy, at the place you left the stream,
+  and it continues in the library's Continue Watching rail. Trying a film out for less than that
+  keeps nothing, and episodes are not kept: seasons are downloaded by the season.
 - **Anime** found through Cinemeta plays through the anime pages (AniList + MegaPlay), not
   torrents: search lists it under Anime, and its film/TV page sends you there.
   Opening a title page prepares the stream, so play usually starts at once; while it connects
