@@ -5,8 +5,12 @@ your folders; it scans them, fetches posters and descriptions, remembers where e
 to, and streams to browsers and TVs — copying the original video whenever the device can play
 it, and re-encoding only when it can't.
 
-Version 3 is a rewrite in Python (FastAPI) with a dependency-free web UI. The Node.js v2 is
-kept on the `backup/v2-before-rebuild` branch.
+Version 3 is a rewrite in Python (FastAPI) with a dependency-free web UI; it replaced an
+earlier Node.js version (v2), which is no longer in this repository.
+
+This is a personal, educational project built for one household's NAS (an Intel N100 box),
+not a hosted service. Some of its online sources (torrents, third-party anime streams) may
+not be legal to use where you live; you are responsible for how you use it.
 
 ## What it does
 
@@ -86,6 +90,9 @@ kept on the `backup/v2-before-rebuild` branch.
   stay on the server, in `live-tv/` beside the database (v2's `catalog.json` there is reused).
 - **Subtitles**: embedded text tracks (SRT, ASS, mov_text) and sidecar files are converted to
   WebVTT once and cached. Picture subtitles (PGS, VobSub) are listed but cannot be shown yet.
+  For releases that only carry picture subtitles, or lack a wanted language, text subtitles
+  are looked up by IMDb id in the public OpenSubtitles catalogue Stremio uses, and at YIFY
+  Subtitles for films (`subsource.py`; `SUBTITLES_ONLINE=false` turns this off).
 - **Per person**: resume positions, Continue Watching, Next Up, Recently Added, favorites,
   watchlist, collections, sequential and shuffle queues, and preferences (audio and subtitle
   language, subtitle mode and size, maximum quality, stereo downmix, autoplay).
@@ -133,10 +140,14 @@ All settings are environment variables; see [.env.example](.env.example).
 | `METADATA_ONLINE` | `true` | `false` never contacts Cinemeta |
 | `SUBTITLE_LANGUAGES` | `ar,da,pt` | Subtitle languages offered on every title; missing ones are machine-translated |
 | `TRANSLATE_URL` | *(compose: the libretranslate service)* | LibreTranslate server for those translations; empty turns translation off |
+| `TRANSLATE_API_KEY` | *(none)* | API key for the LibreTranslate server, if it needs one |
+| `SUBTITLES_ONLINE` | `true` | `false` never looks up subtitles on OpenSubtitles or YIFY |
 | `ONLINE_ANIME` | `true` | Anime search and streaming from AniList + MegaPlay; `false` turns it off |
 | `TORRENT_URL` | *(none)* | The torrent service (`http://vpn:8792` in the compose file); empty turns torrent streaming off |
 | `TORRENT_KEY` | *(none)* | Shared by Mediawan and the torrent service; required by the service |
 | `TORRENTIO_URL` | `https://torrentio.strem.fun` | Where releases are listed |
+| `TORRENT_TRUSTED_GROUPS` | *(built-in list)* | Release groups the streaming filter tries first, comma-separated |
+| `DOWNLOAD_DIR`, `MOVIE_DOWNLOAD_DIR` | *(none; compose: `/downloads`, `/downloads-movies`)* | Where TV season and movie downloads are saved; empty turns that kind of download off |
 | `TORRENT_FALLBACK_SECONDS` | `6` | Wait for a release's file list before racing the next one (2–60) |
 | `TORRENT_CACHE_GB`, `TORRENT_MIN_FREE_GB` | `60`, `10` | Torrent service: cache cap, and free space it always leaves |
 | `TORRENT_UPLOAD_KBPS` | `1024` | Torrent service: upload limit (0 = none) |
@@ -189,6 +200,12 @@ characters. A test skips itself when FFmpeg is missing.
 | `mediawan/media.py` | ffprobe, playback decisions, HLS sessions, hardware encoding, subtitles |
 | `mediawan/torrent.py` | Torrent releases (Torrentio), streams with fallback, wrong-film rejection, season locks |
 | `mediawan/release_rules.py` | Which release to stream: the hard rules and the ranking (pure functions) |
+| `mediawan/catalog.py` | Online films and TV: Cinemeta search and details, per-viewer progress |
+| `mediawan/downloads.py` | Library downloads of TV seasons and movies, one job at a time |
+| `mediawan/online.py` | Online anime: AniList search, MegaPlay streams, signed pass-through proxy |
+| `mediawan/subsource.py` | Text subtitles from OpenSubtitles (Stremio's catalogue) and YIFY Subtitles |
+| `mediawan/translate.py` | Machine-translated subtitles through LibreTranslate |
+| `mediawan/samples.py` | Generates the demo library used in development |
 | `mediawan/torrentd.py` | The torrent engine service: libtorrent, piece priorities, HTTP with ranges, tunnel check |
 | `mediawan/live.py` | IPTV channel import (Xtream, M3U), name matching, shared live streams |
 | `mediawan/sports.py` | TV guides, ESPN fixtures, and the merged sports schedule |
