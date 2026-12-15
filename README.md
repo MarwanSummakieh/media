@@ -88,8 +88,11 @@ kept on the `backup/v2-before-rebuild` branch.
   channels by name and country. Channels can also be browsed and searched by language. One
   FFmpeg per channel is shared by everyone watching it, within the number of connections the
   provider allows. H.264 is copied; interlaced broadcasts become smooth 50 fps for browsers
-  (TVs de-interlace themselves); audio becomes AAC. Channel addresses and the provider login
-  stay on the server, in `live-tv/` beside the database (v2's `catalog.json` there is reused).
+  (TVs de-interlace themselves); audio becomes AAC. Channels that need converting use the same
+  hardware encoder as transcodes, and a channel whose hardware encode fails before its first
+  segment restarts in software. Channel addresses and the provider login stay on the server, in
+  `live-tv/` beside the database (v2's `catalog.json` there is reused), and are kept out of error
+  messages. With `LIVE_TV=false` the Live sports page is hidden from the menu.
 - **Subtitles**: embedded text tracks (SRT, ASS, mov_text) and sidecar files are converted to
   WebVTT once and cached. Picture subtitles (PGS, VobSub) are listed but cannot be shown yet.
 - **Per person**: resume positions, Continue Watching, Next Up, Recently Added, favorites,
@@ -133,7 +136,7 @@ All settings are environment variables; see [.env.example](.env.example).
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `LIBRARY_ROOTS` | *(none)* | Library folders, separated by `:` (`;` on Windows). Names containing Movies/Film or TV/Show/Series/Anime are used as hints |
-| `HWACCEL` | `none` | `qsv`, `vaapi` or `none` (software x264). Only used for transcodes |
+| `HWACCEL` | `none` | `qsv`, `vaapi` or `none` (software x264). Used for transcodes and for live channels that need converting |
 | `MAX_TRANSCODES` | `2` | Simultaneous re-encodes; stream copies get four times as many slots |
 | `SCAN_INTERVAL_SECONDS` | `21600` | Rescan interval; `0` scans only at startup and on demand |
 | `METADATA_ONLINE` | `true` | `false` never contacts Cinemeta |
@@ -150,7 +153,7 @@ All settings are environment variables; see [.env.example](.env.example).
 | `TORRENT_INTERFACE`, `TORRENT_BIND_TUNNEL` | *(any tunnel)*, `true` | Torrent service: which tunnel to require, and whether libtorrent binds its sockets to it |
 | `LIVE_TV` | `true` | Live sports and channels from your IPTV provider; `false` turns it off |
 | `LIVE_TV_DIR` | `live-tv/` beside the database | Channel list (with the provider login) and TV guide cache |
-| `LIVE_GUIDES` | epgshare01 UK1, DE1, NL1, BEIN1 | XMLTV guides, comma-separated (gzip is fine). The provider's own guide is added when it has one |
+| `LIVE_GUIDES` | epgshare01 UK1, DE1, NL1, BEIN1 | XMLTV guides, comma-separated (gzip is fine). Empty uses the defaults; `none` uses no public guides. The provider's own guide is added when it has one |
 | `LIVE_FIXTURES` | `true` | Match fixtures and scores from ESPN; `false` lists guide programmes only |
 | `CINEMETA_BASE` | `https://v3-cinemeta.strem.io` | Metadata source |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | | First administrator, created once on an empty database |
