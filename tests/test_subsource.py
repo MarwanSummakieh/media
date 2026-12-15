@@ -2,7 +2,7 @@
 
 import httpx
 
-from mediawan import subsource
+from media_server import subsource
 
 SRT = "﻿1\r\n00:00:01,000 --> 00:00:02,500\r\n<font color=\"#fff\">Hello</font> {\\an8}there\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\n- Hi\r\n- 42\r\n"
 
@@ -81,8 +81,8 @@ def test_a_file_without_text_subtitles_is_offered_online_ones(tmp_path, clips):
 
     from fastapi.testclient import TestClient
 
-    from mediawan.app import create_app
-    from mediawan.config import Config
+    from media_server.app import create_app
+    from media_server.config import Config
 
     from .conftest import place
     from .test_translate import FakeLibreTranslate

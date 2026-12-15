@@ -23,7 +23,7 @@ import httpx
 
 from .parse import lang_code
 
-log = logging.getLogger("mediawan.subsource")
+log = logging.getLogger("media_server.subsource")
 
 CATALOGUE = "https://opensubtitles-v3.strem.io"
 FILMS = "https://yifysubtitles.ch"

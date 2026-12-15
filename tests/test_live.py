@@ -15,9 +15,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from mediawan import live, sports
-from mediawan.app import create_app
-from mediawan.config import Config
+from media_server import live, sports
+from media_server.app import create_app
+from media_server.config import Config
 
 from .conftest import needs_ffmpeg
 

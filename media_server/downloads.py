@@ -36,7 +36,7 @@ from .db import Database
 from .parse import normalise
 from .torrent import LABELS, TorrentError, Torrents, summary
 
-log = logging.getLogger("mediawan.downloads")
+log = logging.getLogger("media_server.downloads")
 
 ACTIVE = ("finding", "downloading", "copying")
 # A film streamed for this long is kept in the library. Shorter than this is trying a film out,
@@ -100,7 +100,7 @@ class Downloads:
         # Jobs cut short by a restart start again from the beginning.
         self.db.run(f"UPDATE downloads SET state='queued' WHERE state IN ({','.join('?' * len(ACTIVE))})", *ACTIVE)
         if background and self.enabled:
-            threading.Thread(target=self._loop, name="mediawan-downloads", daemon=True).start()
+            threading.Thread(target=self._loop, name="media-downloads", daemon=True).start()
 
     @property
     def enabled(self) -> bool:

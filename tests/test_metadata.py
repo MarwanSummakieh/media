@@ -4,8 +4,8 @@ import time
 import httpx
 import pytest
 
-from mediawan.db import Database
-from mediawan.metadata import Metadata, score
+from media_server.db import Database
+from media_server.metadata import Metadata, score
 
 HEAT = {
     "id": "tt0113277",
@@ -162,7 +162,7 @@ def test_network_failure_stops_the_batch_quietly(tmp_path):
 
 
 def test_cast_and_crew_are_stored_and_shown_with_related_titles(setup):
-    from mediawan.library import Library
+    from media_server.library import Library
 
     db, meta, _ = setup
     HEAT.update(cast=["Al Pacino", "Robert De Niro"], director=["Michael Mann"], writer=["Michael Mann"],

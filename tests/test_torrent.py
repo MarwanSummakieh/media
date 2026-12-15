@@ -7,10 +7,10 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from mediawan.app import create_app
-from mediawan.config import Config
-from mediawan.db import Database
-from mediawan.torrent import Timings, TorrentError, Torrents, episode_mismatch
+from media_server.app import create_app
+from media_server.config import Config
+from media_server.db import Database
+from media_server.torrent import Timings, TorrentError, Torrents, episode_mismatch
 
 from .conftest import needs_ffmpeg
 
@@ -315,7 +315,7 @@ def server(tmp_path, clips):
     def factory():
         torrents, sidecar, _ = make(tmp_path, lambda *x: [a], {a["hash"]: {"metadata": 0}},
                                     file_url=lambda path: str(clips["mkv"]))  # fmt: skip
-        torrents.probe = lambda url: __import__("mediawan.media", fromlist=["probe"]).probe("ffprobe", url)
+        torrents.probe = lambda url: __import__("media_server.media", fromlist=["probe"]).probe("ffprobe", url)
         db_holder["sidecar"] = sidecar
         return torrents
 
@@ -374,8 +374,8 @@ def test_play_before_ready_says_so(server):
 
 @needs_ffmpeg
 def test_an_embedded_subtitle_track_is_read_in_the_background_with_progress(tmp_path, clips):
-    from mediawan import media
-    from mediawan.torrent import SubtitleJobs
+    from media_server import media
+    from media_server.torrent import SubtitleJobs
 
     info = media.probe("ffprobe", clips["mkv"])
     index = next(s["index"] for s in info["subtitles"] if s["text"])
@@ -400,7 +400,7 @@ def test_a_prepared_stream_also_fetches_the_viewers_resume_point(tmp_path):
 def test_history_from_before_torrents_were_the_only_source_is_kept(tmp_path):
     import sqlite3
 
-    from mediawan.db import MIGRATIONS, Database
+    from media_server.db import MIGRATIONS, Database
 
     path = tmp_path / "old.sqlite"
     old = sqlite3.connect(path)

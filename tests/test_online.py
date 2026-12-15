@@ -6,10 +6,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from mediawan import online
-from mediawan.app import create_app
-from mediawan.config import Config
-from mediawan.db import Database
+from media_server import online
+from media_server.app import create_app
+from media_server.config import Config
+from media_server.db import Database
 
 ADMIN = {"email": "admin@example.test", "password": "correct horse battery"}
 SUB_HASH = "/anime/" + "a" * 32 + "/" + "b" * 32

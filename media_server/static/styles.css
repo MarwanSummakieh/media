@@ -1,8 +1,8 @@
-/* Mediawan v3. One stylesheet for phones, desktops and TVs.
+/* Media v3. One stylesheet for phones, desktops and TVs.
 
    Layout follows the familiar media-server pattern: a top bar, a left sidebar of libraries,
    shelves of posters on Home, poster grids for libraries, and title pages over full-bleed
-   backdrops. Identity is Mediawan's own: the wave-M mark and a teal accent.
+   backdrops. Identity is the app's own: the wave-M mark and a teal accent.
 
    Samsung's 2020 TVs run Chromium 69, so this file avoids what that engine lacks:
    no flexbox `gap` (margins instead), no `aspect-ratio` (padding-top boxes), no `inset`,

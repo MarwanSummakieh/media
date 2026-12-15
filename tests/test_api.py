@@ -3,8 +3,8 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from mediawan.app import create_app
-from mediawan.config import Config
+from media_server.app import create_app
+from media_server.config import Config
 
 from .conftest import needs_ffmpeg, place
 
@@ -288,7 +288,8 @@ def test_artwork_routes(server):
 def test_static_ui_is_served(tmp_path):
     config = Config(database=tmp_path / "db.sqlite", runtime=tmp_path / "rt", metadata_online=False)
     with TestClient(create_app(config, background=False)) as client:
-        assert "<b>Mediawan</b>" in client.get("/").text
+        page = client.get("/").text
+        assert "<title>Media</title>" in page and "<b>Media</b>" in page
         assert client.get("/static/app.js").status_code == 200
         assert client.get("/static/vendor/hls.min.js").status_code == 200
 

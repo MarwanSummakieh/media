@@ -32,7 +32,7 @@ import httpx
 
 from . import media
 
-log = logging.getLogger("mediawan.live")
+log = logging.getLogger("media_server.live")
 
 # Many providers refuse anything that does not look like a set-top box or media player.
 AGENT = "VLC/3.0.20 LibVLC/3.0.20"
@@ -804,7 +804,7 @@ class Streams:
         shutil.rmtree(self.root, ignore_errors=True)
         self.root.mkdir(parents=True, exist_ok=True)
         self.stopping = threading.Event()
-        threading.Thread(target=self._reaper, name="mediawan-live", daemon=True).start()
+        threading.Thread(target=self._reaper, name="media-live", daemon=True).start()
 
     # -- probing --
 

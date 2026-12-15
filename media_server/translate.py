@@ -2,7 +2,7 @@
 
 SUBTITLE_LANGUAGES (default Arabic, Danish, Portuguese) are always offered. A real track is used
 when the file or stream has one. When it does not, the best text track (English first) is
-machine-translated by a LibreTranslate server running next to Mediawan and saved, so each episode
+machine-translated by a LibreTranslate server running next to the app and saved, so each episode
 is translated once. Playback starts translating the missing languages in the background, so
 picking one is usually instant; a language asked for in the player jumps the queue.
 """
@@ -23,7 +23,7 @@ import httpx
 
 from .parse import LANGUAGE_NAMES
 
-log = logging.getLogger("mediawan.translate")
+log = logging.getLogger("media_server.translate")
 
 BATCH = 40  # strings per LibreTranslate request
 RETRY_FAILED_AFTER = 30  # seconds before a failed translation may be tried again
@@ -223,7 +223,7 @@ class Translator:
             heapq.heappush(self.queue, (job.priority, next(self.order), key))
             if not self.thread or not self.thread.is_alive():
                 self.thread = threading.Thread(
-                    target=self._loop, name="mediawan-translate", daemon=True
+                    target=self._loop, name="media-translate", daemon=True
                 )
                 self.thread.start()
             self.lock.notify()

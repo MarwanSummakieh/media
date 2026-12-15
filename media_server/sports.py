@@ -35,7 +35,7 @@ import httpx
 
 from . import live
 
-log = logging.getLogger("mediawan.sports")
+log = logging.getLogger("media_server.sports")
 
 EPGSHARE = "https://epgshare01.online/epgshare01/epg_ripper_{}.xml.gz"
 DEFAULT_GUIDES = [EPGSHARE.format(c) for c in ("UK1", "DE1", "NL1", "BEIN1")]
@@ -149,7 +149,7 @@ class Guide:
         self.path = self.folder / "guide.json"
         self.client = client or httpx.Client(
             timeout=httpx.Timeout(30, read=120), follow_redirects=True,
-            headers={"User-Agent": "Mediawan/3 (+https://github.com/)"},
+            headers={"User-Agent": "Media/3 (+https://github.com/MarwanSummakieh/media)"},
         )  # fmt: skip
         self.lock = threading.Lock()
         self.running = False

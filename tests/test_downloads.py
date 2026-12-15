@@ -6,10 +6,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from mediawan.app import create_app
-from mediawan.config import Config
-from mediawan.downloads import DownloadError, Downloads, safe_name
-from mediawan.parse import parse_path
+from media_server.app import create_app
+from media_server.config import Config
+from media_server.downloads import DownloadError, Downloads, safe_name
+from media_server.parse import parse_path
 
 from .test_torrent import FILM, SHOW, FakeSidecar, GiB, MiB, make, release, wait_done
 

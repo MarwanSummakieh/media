@@ -1,6 +1,6 @@
-"""Mediawan's torrent engine: streams one file of a torrent over HTTP while it downloads.
+"""The torrent engine: streams one file of a torrent over HTTP while it downloads.
 
-It runs as its own process from the same image (`python -m mediawan.torrentd`), inside the VPN
+It runs as its own process from the same image (`python -m media_server.torrentd`), inside the VPN
 container's network namespace (docker-compose: service `torrent`, network_mode "service:vpn"),
 so peer traffic has no route except the tunnel; Gluetun's kill switch is the real guard. As a
 second line it refuses to start torrents unless a tunnel interface is up, binds libtorrent's
@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-log = logging.getLogger("mediawan.torrentd")
+log = logging.getLogger("media_server.torrentd")
 
 MiB = 1048576
 GiB = 1073741824
@@ -365,7 +365,7 @@ class Engine:
         self.bound = interface
         category = lt.alert_category
         return {
-            "user_agent": "Mediawan",
+            "user_agent": "Media",
             # Bound to the tunnel interface when there is one, so libtorrent itself can only
             # use it; local discovery and router port mapping would leak past the VPN.
             "listen_interfaces": f"{interface}:{port}" if interface else f"0.0.0.0:{port},[::]:{port}",
@@ -857,7 +857,7 @@ TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mkv": "video/x-matroska", "
 def make_handler(engine: Engine, settings: Settings):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        server_version = "mediawan-torrentd"
+        server_version = "media-torrentd"
 
         def log_message(self, fmt, *args):  # quiet: FFmpeg makes many range requests
             log.debug("%s %s", self.address_string(), fmt % args)
@@ -1070,7 +1070,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     settings = Settings.from_env()
     if not settings.key:
-        sys.exit("TORRENT_KEY is not set. Give the torrent service and Mediawan the same long random key.")
+        sys.exit("TORRENT_KEY is not set. Give the torrent service and the web app the same long random key.")
     if settings.allow_hashes:
         log.warning("DEVELOPMENT: only these info hashes may be added: %s", ", ".join(sorted(settings.allow_hashes)))
     server = serve(settings)

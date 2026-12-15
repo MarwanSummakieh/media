@@ -1,4 +1,4 @@
-/* Mediawan v3 web UI. Plain ES2017 so Tizen's Chromium 69 runs it without a build step:
+/* Media v3 web UI. Plain ES2017 so Tizen's Chromium 69 runs it without a build step:
    no optional chaining, no ??, no class fields, no object spread. */
 (function () {
   "use strict";
@@ -8,10 +8,19 @@
   var $$ = function (sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); };
   var main = $("#main");
   var ME = null;
+  // Saved settings. Keys made before the rename ("mediawan.*") are read once and copied over.
+  function stored(key) {
+    var value = localStorage.getItem("media." + key);
+    if (value === null) {
+      value = localStorage.getItem("mediawan." + key);
+      if (value !== null) localStorage.setItem("media." + key, value);
+    }
+    return value;
+  }
   var CLIENT = (function () {
     try {
-      var id = localStorage.getItem("mediawan.client");
-      if (!id) { id = Math.random().toString(36).slice(2, 12); localStorage.setItem("mediawan.client", id); }
+      var id = stored("client");
+      if (!id) { id = Math.random().toString(36).slice(2, 12); localStorage.setItem("media.client", id); }
       return id;
     } catch (e) { return "web"; }
   })();
@@ -779,7 +788,7 @@
     if (!data.rails.length) {
       document.body.classList.remove("over-art");
       var admin = ME.role === "admin";
-      return paint(view, stateHtml("film", "Welcome to Mediawan", admin
+      return paint(view, stateHtml("film", "Welcome to Media", admin
         ? "Your library is empty. Add folders with LIBRARY_ROOTS, then run a scan from Admin. You can also find anime and films online from Search."
         : "Your library is empty. Ask your administrator to add some media, or find anime and films online from Search.",
         (admin ? '<a class="btn primary" href="#/admin/library" data-autofocus>' + icon("refresh") + "Scan the library</a>" : "") +
@@ -2031,8 +2040,8 @@
   }
   function liveLang(value) {
     try {
-      if (value !== undefined) localStorage.setItem("mediawan.liveLang", value);
-      return localStorage.getItem("mediawan.liveLang") || "";
+      if (value !== undefined) localStorage.setItem("media.liveLang", value);
+      return stored("liveLang") || "";
     } catch (e) { return value || ""; }
   }
   function hhmm(epoch) {
@@ -2361,7 +2370,7 @@
     if (!$("#player").hidden) Player.close();
     api("/api/status").then(function (status) {
       var setup = status.setup;
-      main.innerHTML = '<div class="auth-wrap"><form class="auth" id="auth"><div class="logo">' + icon("logo") + "<b>Mediawan</b></div><h1>" + (setup ? "Welcome" : "Sign in") + "</h1>" +
+      main.innerHTML = '<div class="auth-wrap"><form class="auth" id="auth"><div class="logo">' + icon("logo") + "<b>Media</b></div><h1>" + (setup ? "Welcome" : "Sign in") + "</h1>" +
         (setup ? '<p class="muted">Create the administrator account to get started.</p><label>Name<input name="name" value="Administrator"></label>' : '<p class="muted">Your films and shows, everywhere.</p>') +
         '<label>Email<input name="email" type="email" autocomplete="username" required data-autofocus></label>' +
         '<label>Password<input name="password" type="password" autocomplete="' + (setup ? "new-password" : "current-password") + '" required' + (setup ? ' minlength="10"' : "") + "></label>" +
@@ -3382,7 +3391,7 @@
 
     return { open: open, close: close, key: key, caps: caps };
   })();
-  window.MediawanPlayer = Player;
+  window.MediaPlayer = Player;
 
   start();
 })();

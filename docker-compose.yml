@@ -1,8 +1,14 @@
 services:
-  mediawan:
+  media:
     build: .
-    image: mediawan:3-local
+    image: media-server:3-local
     restart: unless-stopped
+    # The app was called Mediawan before; the alias keeps http://mediawan:8787 working for the
+    # Cloudflare tunnel's configured origin and anything else that used the old service name.
+    # Aliases from docker-compose.override.yml are added to these, not swapped for them.
+    networks:
+      default:
+        aliases: [mediawan]
     # Root by default so the bind mounts are always writable. Set PUID/PGID to drop privileges
     # to a user that owns DATA_DIR and TRANSCODE_DIR.
     user: "${PUID:-0}:${PGID:-0}"
@@ -36,7 +42,7 @@ services:
       LIVE_FIXTURES: ${LIVE_FIXTURES:-true}
     volumes:
       - ${DATA_DIR:-./data}:/data
-      - ${MEDIA_DIR:-./media}:/media:ro # Mediawan never writes to your media...
+      - ${MEDIA_DIR:-./media}:/media:ro # The app never writes to your media...
       # ...except TV season downloads (DOWNLOAD_DIR) and movie downloads (MOVIE_DOWNLOAD_DIR).
       - ${MEDIA_DIR:-./media}/TV:/downloads
       - ${MEDIA_DIR:-./media}/Movies:/downloads-movies
@@ -72,7 +78,7 @@ services:
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN}
-    depends_on: [mediawan]
+    depends_on: [media]
 
   # Optional NordVPN tunnel. It is off unless started with --profile vpn. The torrent service
   # joins it with network_mode: "service:vpn", so its traffic has no route but the tunnel.
@@ -94,27 +100,27 @@ services:
       OPENVPN_PASSWORD_SECRETFILE: /run/secrets/vpn/openvpn_password
       WIREGUARD_PRIVATE_KEY_SECRETFILE: /run/secrets/vpn/wireguard_private_key
       TZ: ${TZ:-Europe/Copenhagen}
-      # Gluetun's firewall drops inbound connections; this lets Mediawan reach the torrent
+      # Gluetun's firewall drops inbound connections; this lets the app reach the torrent
       # service (which lives in this container's network) at http://vpn:8792. The port only
       # opens on the compose network side, never through the tunnel.
       FIREWALL_INPUT_PORTS: ${TORRENTD_PORT:-8792}
     volumes:
       - ${VPN_SECRETS_DIR:-./vpn-secrets}:/run/secrets/vpn:ro
 
-  # Torrent streaming engine (mediawan/torrentd.py), from the same image. It shares the vpn
+  # Torrent streaming engine (media_server/torrentd.py), from the same image. It shares the vpn
   # container's network, so peers only ever see the VPN's address: Gluetun's kill switch is
   # the guard, and the engine itself refuses to start torrents unless the tunnel is up.
   # Its cache lives under the transcode folder, capped, and is wiped on start and when idle.
   torrent:
     profiles: [vpn]
     build: .
-    image: mediawan:3-local
+    image: media-server:3-local
     restart: unless-stopped
     user: "${PUID:-0}:${PGID:-0}"
     network_mode: "service:vpn"
-    command: ["python", "-m", "mediawan.torrentd"]
+    command: ["python", "-m", "media_server.torrentd"]
     environment:
-      # The same long random string as Mediawan's TORRENT_KEY; without it the engine exits.
+      # The same long random string as the app's TORRENT_KEY; without it the engine exits.
       TORRENT_KEY: ${TORRENT_KEY:-}
       TORRENTD_PORT: ${TORRENTD_PORT:-8792}
       TRANSCODE_DIR: /transcode

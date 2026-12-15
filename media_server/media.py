@@ -23,7 +23,7 @@ from pathlib import Path
 
 from .parse import lang_code
 
-log = logging.getLogger("mediawan.media")
+log = logging.getLogger("media_server.media")
 
 TEXT_SUBTITLE_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text"}
 HLS_FILE = re.compile(r"^(index\.m3u8|init\.mp4|seg\d{5}\.m4s)$")

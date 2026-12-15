@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from mediawan import torrentd as td
+from media_server import torrentd as td
 
 
 def test_head_and_tail_come_first_then_reader_windows_with_deadlines():

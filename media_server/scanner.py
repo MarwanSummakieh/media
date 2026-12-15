@@ -18,7 +18,7 @@ from .parse import (
     title_key,
 )
 
-log = logging.getLogger("mediawan.scanner")
+log = logging.getLogger("media_server.scanner")
 
 # NAS housekeeping folders (Synology/UGREEN thumbnails, recycle bins) are never media.
 SKIP_DIRS = {"@eadir", "#recycle", "#snapshot", "$recycle.bin", "lost+found", ".trash", "@recycle"}

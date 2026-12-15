@@ -2,7 +2,7 @@
 
 MegaPlay hosts the old HiAnime library and looks episodes up by AniList or MyAnimeList id.
 Its CDN only answers requests that carry `Referer: https://megaplay.buzz/`, which a browser
-cannot set, so playlists, segments and subtitles are fetched by Mediawan and passed through
+cannot set, so playlists, segments and subtitles are fetched by the server and passed through
 untouched (never re-encoded). Every proxied address is signed with a server key, so the proxy
 can only fetch URLs this module produced.
 """
@@ -25,7 +25,7 @@ from .db import Database
 from .library import COMPLETE_RATIO, COMPLETE_REMAINING
 from .parse import LANGUAGES, normalise
 
-log = logging.getLogger("mediawan.online")
+log = logging.getLogger("media_server.online")
 
 ANILIST = "https://graphql.anilist.co"
 MEGAPLAY = "https://megaplay.buzz"
@@ -400,7 +400,7 @@ class Online:
         return f"/api/online/{kind}/{self.sign(url)}"
 
     def rewrite(self, playlist: str, base: str) -> str:
-        """Point every playlist entry, and every URI="…" attribute, back through Mediawan."""
+        """Point every playlist entry, and every URI="…" attribute, back through this server."""
         out = []
         for line in playlist.splitlines():
             stripped = line.strip()

@@ -16,7 +16,7 @@ from . import live, sports
 from .auth import admin_user, current_user
 from .config import Config
 
-log = logging.getLogger("mediawan.live")
+log = logging.getLogger("media_server.live")
 
 
 def _scrub(text: str) -> str:
@@ -82,7 +82,7 @@ def start(state, config: Config, background: bool, client=None, fixtures_client=
                         log.error("Guide refresh failed: %s", _scrub(error))  # no URLs in logs
                 state.guide_stop.wait(900)
 
-        threading.Thread(target=loop, name="mediawan-guide", daemon=True).start()
+        threading.Thread(target=loop, name="media-guide", daemon=True).start()
 
 
 def stop(state):

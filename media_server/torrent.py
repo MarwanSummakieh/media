@@ -37,7 +37,7 @@ from . import release_rules as rr
 from .db import Database
 from .online import OnlineError
 
-log = logging.getLogger("mediawan.torrent")
+log = logging.getLogger("media_server.torrent")
 
 QUALITIES = rr.STREAM_RESOLUTIONS  # 480, 720, 1080, 2160
 LABELS = {480: "SD", 720: "720p", 1080: "1080p", 2160: "4K"}
@@ -302,7 +302,7 @@ class Torrents:
         self.torrentio = torrentio.rstrip("/")
         self.dev_sintel = dev_sintel.strip()
         self.client = client or httpx.Client(timeout=12, follow_redirects=True,
-                                             headers={"User-Agent": "Mozilla/5.0 Mediawan"})  # fmt: skip
+                                             headers={"User-Agent": "Mozilla/5.0 Media"})  # fmt: skip
         self.timings = timings or Timings()
         self.probe = probe or (lambda url: media.probe(ffprobe, url))
         self.listings: dict[tuple, dict] = {}
@@ -315,7 +315,7 @@ class Torrents:
         if self.dev_sintel:
             log.warning("DEVELOPMENT: the releases of %s are replaced by Sintel (TORRENT_DEV_SINTEL)", self.dev_sintel)
         if background and self.enabled:
-            threading.Thread(target=self._loop, name="mediawan-torrent", daemon=True).start()
+            threading.Thread(target=self._loop, name="media-torrent", daemon=True).start()
 
     @property
     def enabled(self) -> bool:

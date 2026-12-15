@@ -1,4 +1,4 @@
-# Mediawan
+# Media
 
 A self-hosted, Plex-style media server for the films and shows on your own NAS. Point it at
 your folders; it scans them, fetches posters and descriptions, remembers where everyone got
@@ -41,7 +41,7 @@ not be legal to use where you live; you are responsible for how you use it.
   where it stopped. A failed hardware encode retries in software automatically.
 - **Online anime.** Search also asks AniList, and anime it finds plays from MegaPlay (the old
   HiAnime library), subtitled or dubbed, with Skip Intro and resume. MegaPlay's servers only
-  answer requests carrying their own Referer, which browsers cannot send, so Mediawan fetches
+  answer requests carrying their own Referer, which browsers cannot send, so the server fetches
   the playlists, segments and subtitles and passes them through unchanged (never re-encoded).
   Proxied links are signed, so the server cannot be used to fetch anything else.
 - **Online films and series over BitTorrent**, through the VPN. Title pages from search offer
@@ -62,7 +62,7 @@ not be legal to use where you live; you are responsible for how you use it.
   `Movie (Year)/Movie (Year).mkv`, and Download season on a show page saves every aired episode
   into the library's TV folder (`DOWNLOAD_DIR`) as `Show (Year)/Season NN/Show - SxxEyy.mkv`, one
   file at a time, through the torrent engine inside the VPN. Those folders are the only places
-  Mediawan writes to your media. Releases are chosen exactly as for streaming, including the
+  the app writes to your media. Releases are chosen exactly as for streaming, including the
   older-series rules (720p or SD when nothing sound exists at 1080p), wrong-film checks, and the
   streaming filter. Progress, cancel and retry are under Admin > Downloads.
 - **A film you stream is kept**: once a film has been streaming for three minutes it is saved
@@ -122,7 +122,7 @@ docker compose --profile tunnel up -d    # optional Cloudflare tunnel
 Open `http://<nas>:8787`. If `ADMIN_EMAIL`/`ADMIN_PASSWORD` are blank, the first visit asks
 you to create the administrator account.
 
-The media folder is mounted **read-only**: Mediawan never changes your files. The image is
+The media folder is mounted **read-only**: the app never changes your files. The image is
 Debian trixie with FFmpeg 7.1, the non-free Intel media driver and Intel VPL, which is what the
 N100 needs for QuickSync. The compose file passes `/dev/dri` through and adds the container to
 the `video` and `render` groups — check the real group IDs on the NAS with
@@ -130,11 +130,34 @@ the `video` and `render` groups — check the real group IDs on the NAS with
 usable inside the container:
 
 ```bash
-docker compose exec mediawan vainfo --display drm --device /dev/dri/renderD128
+docker compose exec media vainfo --display drm --device /dev/dri/renderD128
 ```
 
 Admin → Now playing shows each stream's mode, why it was chosen, and whether it is running on
 `qsv` or fell back to software.
+
+### Upgrading from Mediawan
+
+The app used to be called Mediawan. Upgrading an existing install keeps everything:
+
+- **The database stays where it is.** The default is now `media.sqlite` (`MEDIA_DB`), but when
+  that file does not exist and a `mediawan.sqlite` sits beside it, the old file is used in
+  place. Nothing is moved or copied, so the previous image still works after a rollback.
+  `MEDIAWAN_DB` is still read when `MEDIA_DB` is not set.
+- **Nobody is signed out.** The sign-in cookie keeps its old name, and settings a browser saved
+  (its device id, the live TV language) are carried over.
+- **Addresses keep working.** The compose service is now `media`, and it keeps the network
+  aliases `mediawan` and `web`, so a Cloudflare tunnel origin such as `http://mediawan:8787`
+  needs no change. Data folders and the translation models volume are unchanged as long as
+  the compose folder (the project name) stays the same.
+
+Because the service was renamed, the old `mediawan` container is left behind as an orphan and
+still holds port 8787. Remove it in the same step, naming every profile you use so their
+containers are recreated too:
+
+```bash
+docker compose --profile vpn --profile tunnel up -d --build --remove-orphans
+```
 
 ## Configuration
 
@@ -153,7 +176,7 @@ All settings are environment variables; see [.env.example](.env.example).
 | `SUBTITLES_ONLINE` | `true` | `false` never looks up subtitles on OpenSubtitles or YIFY |
 | `ONLINE_ANIME` | `true` | Anime search and streaming from AniList + MegaPlay; `false` turns it off |
 | `TORRENT_URL` | *(none)* | The torrent service (`http://vpn:8792` in the compose file); empty turns torrent streaming off |
-| `TORRENT_KEY` | *(none)* | Shared by Mediawan and the torrent service; required by the service |
+| `TORRENT_KEY` | *(none)* | Shared by the web app and the torrent service; required by the service |
 | `TORRENTIO_URL` | `https://torrentio.strem.fun` | Where releases are listed |
 | `TORRENT_TRUSTED_GROUPS` | *(built-in list)* | Release groups the streaming filter tries first, comma-separated |
 | `DOWNLOAD_DIR`, `MOVIE_DOWNLOAD_DIR` | *(none; compose: `/downloads`, `/downloads-movies`)* | Where TV season and movie downloads are saved; empty turns that kind of download off |
@@ -168,7 +191,7 @@ All settings are environment variables; see [.env.example](.env.example).
 | `LIVE_FIXTURES` | `true` | Match fixtures and scores from ESPN; `false` lists guide programmes only |
 | `CINEMETA_BASE` | `https://v3-cinemeta.strem.io` | Metadata source |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | | First administrator, created once on an empty database |
-| `MEDIAWAN_DB` | `data/mediawan.sqlite` | Database (artwork is cached next to it in `art/`) |
+| `MEDIA_DB` | `data/media.sqlite` | Database (artwork is cached next to it in `art/`). An existing `mediawan.sqlite` beside it is used in place; `MEDIAWAN_DB` is read when this is unset |
 | `TRANSCODE_DIR` | `.runtime` | Temporary HLS segments and converted subtitles |
 | `COOKIE_SECURE` | `false` | Mark the sign-in cookie HTTPS-only |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Proxies trusted to set `X-Forwarded-For` |
@@ -181,13 +204,13 @@ Needs Python 3.12+, [uv](https://docs.astral.sh/uv/) and FFmpeg on `PATH`.
 
 ```bash
 uv sync
-uv run python -m mediawan.samples media/demo   # a small generated demo library
-LIBRARY_ROOTS="media/demo/Movies:media/demo/TV" uv run mediawan
+uv run python -m media_server.samples media/demo   # a small generated demo library
+LIBRARY_ROOTS="media/demo/Movies:media/demo/TV" uv run media-server
 uv run pytest
-uv run ruff check mediawan tests
+uv run ruff check media_server tests
 ```
 
-`mediawan.samples` builds real clips that cover every playback path: H.264/AAC MP4 (direct),
+`media_server.samples` builds real clips that cover every playback path: H.264/AAC MP4 (direct),
 H.264/AC-3 5.1 MKV with subtitles (remux), MPEG-4 ASP AVI and 10-bit H.264 MKV (transcode),
 plus season and anime layouts and one file that lands in the review list.
 
@@ -200,27 +223,27 @@ characters. A test skips itself when FFmpeg is missing.
 
 | File | Role |
 | --- | --- |
-| `mediawan/config.py` | Settings from environment variables |
-| `mediawan/db.py` | SQLite with numbered migrations |
-| `mediawan/auth.py` | Accounts, scrypt hashes, session cookies, login rate limit |
-| `mediawan/parse.py` | File and folder name parser, sidecar subtitle detection |
-| `mediawan/scanner.py` | Library walk, missing files, review list, admin placements |
-| `mediawan/metadata.py` | Cinemeta matching, locked admin edits, artwork cache |
-| `mediawan/media.py` | ffprobe, playback decisions, HLS sessions, hardware encoding, subtitles |
-| `mediawan/torrent.py` | Torrent releases (Torrentio), streams with fallback, wrong-film rejection, season locks |
-| `mediawan/release_rules.py` | Which release to stream: the hard rules and the ranking (pure functions) |
-| `mediawan/catalog.py` | Online films and TV: Cinemeta search and details, per-viewer progress |
-| `mediawan/downloads.py` | Library downloads of TV seasons and movies, one job at a time |
-| `mediawan/online.py` | Online anime: AniList search, MegaPlay streams, signed pass-through proxy |
-| `mediawan/subsource.py` | Text subtitles from OpenSubtitles (Stremio's catalogue) and YIFY Subtitles |
-| `mediawan/translate.py` | Machine-translated subtitles through LibreTranslate |
-| `mediawan/samples.py` | Generates the demo library used in development |
-| `mediawan/torrentd.py` | The torrent engine service: libtorrent, piece priorities, HTTP with ranges, tunnel check |
-| `mediawan/live.py` | IPTV channel import (Xtream, M3U), name matching, shared live streams |
-| `mediawan/sports.py` | TV guides, ESPN fixtures, and the merged sports schedule |
-| `mediawan/live_api.py` | Live sports routes and the Admin → Live TV page |
-| `mediawan/library.py` | History, rails, tags, collections, queues, preferences |
-| `mediawan/app.py` | FastAPI routes and background jobs |
-| `mediawan/static/` | Web UI: `app.js` (router, D-pad navigation, player), `styles.css`, hls.js |
+| `media_server/config.py` | Settings from environment variables |
+| `media_server/db.py` | SQLite with numbered migrations |
+| `media_server/auth.py` | Accounts, scrypt hashes, session cookies, login rate limit |
+| `media_server/parse.py` | File and folder name parser, sidecar subtitle detection |
+| `media_server/scanner.py` | Library walk, missing files, review list, admin placements |
+| `media_server/metadata.py` | Cinemeta matching, locked admin edits, artwork cache |
+| `media_server/media.py` | ffprobe, playback decisions, HLS sessions, hardware encoding, subtitles |
+| `media_server/torrent.py` | Torrent releases (Torrentio), streams with fallback, wrong-film rejection, season locks |
+| `media_server/release_rules.py` | Which release to stream: the hard rules and the ranking (pure functions) |
+| `media_server/catalog.py` | Online films and TV: Cinemeta search and details, per-viewer progress |
+| `media_server/downloads.py` | Library downloads of TV seasons and movies, one job at a time |
+| `media_server/online.py` | Online anime: AniList search, MegaPlay streams, signed pass-through proxy |
+| `media_server/subsource.py` | Text subtitles from OpenSubtitles (Stremio's catalogue) and YIFY Subtitles |
+| `media_server/translate.py` | Machine-translated subtitles through LibreTranslate |
+| `media_server/samples.py` | Generates the demo library used in development |
+| `media_server/torrentd.py` | The torrent engine service: libtorrent, piece priorities, HTTP with ranges, tunnel check |
+| `media_server/live.py` | IPTV channel import (Xtream, M3U), name matching, shared live streams |
+| `media_server/sports.py` | TV guides, ESPN fixtures, and the merged sports schedule |
+| `media_server/live_api.py` | Live sports routes and the Admin → Live TV page |
+| `media_server/library.py` | History, rails, tags, collections, queues, preferences |
+| `media_server/app.py` | FastAPI routes and background jobs |
+| `media_server/static/` | Web UI: `app.js` (router, D-pad navigation, player), `styles.css`, hls.js |
 
 API docs are served at `/api/docs`.

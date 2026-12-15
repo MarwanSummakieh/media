@@ -1,4 +1,4 @@
-"""The Mediawan web server: JSON API plus the static web UI."""
+"""The Media web server: JSON API plus the static web UI."""
 
 import json
 import logging
@@ -30,7 +30,7 @@ from .online import CDN_HEADERS, Online, OnlineError
 from .scanner import Scanner
 from .torrent import LABELS, Timings, TorrentError, Torrents
 
-log = logging.getLogger("mediawan")
+log = logging.getLogger("media_server")
 STATIC = Path(__file__).parent / "static"
 
 
@@ -48,7 +48,7 @@ class Jobs:
         self.metadata_running = False
 
     def start(self):
-        self.thread = threading.Thread(target=self._loop, name="mediawan-jobs", daemon=True)
+        self.thread = threading.Thread(target=self._loop, name="media-jobs", daemon=True)
         self.thread.start()
 
     def trigger(self):
@@ -176,7 +176,7 @@ def create_app(
         state.db.close()
 
     app = FastAPI(
-        title="Mediawan",
+        title="Media",
         version=__version__,
         lifespan=lifespan,
         docs_url="/api/docs",

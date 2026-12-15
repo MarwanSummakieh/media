@@ -19,7 +19,7 @@ import httpx
 from .db import Database
 from .parse import normalise
 
-log = logging.getLogger("mediawan.metadata")
+log = logging.getLogger("media_server.metadata")
 
 EDITABLE = (
     "name",
@@ -92,7 +92,7 @@ class Metadata:
         self.online = online
         self.art_dir = Path(art_dir)
         self.client = client or httpx.Client(
-            timeout=10, follow_redirects=True, headers={"User-Agent": "mediawan/3"}
+            timeout=10, follow_redirects=True, headers={"User-Agent": "media-server/3"}
         )
 
     # ---- Cinemeta ------------------------------------------------------------------------
