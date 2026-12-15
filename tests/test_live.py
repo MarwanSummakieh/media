@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -526,3 +527,501 @@ def test_config_from_env(tmp_path):
     assert config.live_tv is False and config.live_dir == Path(tmp_path).resolve()
     assert config.live_guides == ["https://a", "https://b"]
     assert Config.from_env({}).live_guides is None
+    assert Config.from_env({"LIVE_GUIDES": ""}).live_guides is None
+    assert Config.from_env({"LIVE_GUIDES": "  "}).live_guides is None
+    assert Config.from_env({"LIVE_GUIDES": "none"}).live_guides == []
+    assert Config.from_env({"LIVE_GUIDES": "FALSE"}).live_guides == []
+
+
+# ---- regressions: channel matching, catalog, guide, fixtures, streams & API ----------------
+
+
+@pytest.mark.parametrize(
+    "guide, provider_name",
+    [
+        ("SkySp PL HD", "UK: SKY SPORTS PREMIER LEAGUE 50FPS"),
+        ("SkySpMainEvHD", "UK: SKY SPORTS MAIN EVENT 60FPS H265"),
+        ("TNT Sport 1 HD", "UK - TNT SPORTS 1 H264 1080P"),
+        ("beIN MAX 1", "4K BEIN MAX 1"),
+        ("Sky Sports+", "SkySp+HD"),
+    ],
+)
+def test_channel_key_normalizes_formats_and_prefixes(guide, provider_name):
+    assert live.channel_key(guide) == live.channel_key(provider_name)
+
+
+def test_guide_keys_normalizes_leading_zeros_and_bein_ar():
+    assert live.channel_key("beIN SPORTS MAX 5") in sports.guide_keys(
+        "NEW_beIN-SPORTS-MAX-05_AR.bein", ["NEW_beIN-SPORTS-MAX-05_AR"]
+    )
+
+
+def test_channel_key_and_regions_keep_non_country_prefixes_and_tags():
+    assert live.channel_key("TNT - Sports 1") == "tnt sports 1"
+    assert live.region_of("UK - Sky Sports 1", "") == "United Kingdom"
+    assert live.region_of("FR - beIN Sports 1", "") == "France"
+    assert live.language_of("beIN SPORTS 1 EN HD", "", "Arabic / MENA") == "English"
+    assert live.language_of("beIN SPORTS 1 FR 1080p", "", "Arabic / MENA") == "French"
+    assert live.REGION_LANGUAGE["Serbia"] == "Serbian"
+    assert live.REGION_LANGUAGE["Croatia"] == "Croatian"
+    assert "saudi-pro-league" not in live.competition_ids("SSC Napoli v Milan")
+    assert "saudi-pro-league" not in live.competition_ids("Saudi Arabian Grand Prix")
+    assert "league-cup" not in live.competition_ids("EFL Championship")
+    assert "league-cup" in live.competition_ids("EFL Cup Final")
+
+
+def test_catalog_playlist_language_search_status_scrubbing_and_xtream(tmp_path):
+    text = (
+        "#EXTM3U\n"
+        '#EXTINF:-1 tvg-language="da" group-title="Sports",Super Channel\n'
+        "http://iptv.example/user%401/p%2Fss/99.ts\n"
+    )
+    cat = live.Catalog(tmp_path / "m3u")
+    assert cat.import_m3u(text) == 1
+    assert cat.channels[0]["languageSource"] == "playlist"
+    assert cat.channels[0]["language"] == "Danish"
+    reloaded = live.Catalog(tmp_path / "m3u")
+    assert reloaded.channels[0]["language"] == "Danish"
+    assert reloaded.account() == {
+        "server": "http://iptv.example",
+        "username": "user@1",
+        "password": "p/ss",
+    }
+
+    # Search handles abbreviated query tokens ("sky sp pl")
+    cat.replace(
+        [
+            live.describe("UK: SKY SPORTS PREMIER LEAGUE HD", "UK| SPORTS", "http://ex/1.ts"),
+            live.describe("UK: SKY SPORTS F1 4K", "UK| SPORTS", "http://ex/2.ts"),
+        ],
+        "test",
+    )
+    assert [c["name"] for c in cat.search("sky sp pl")["channels"]] == [
+        "UK: SKY SPORTS PREMIER LEAGUE HD"
+    ]
+    assert [c["name"] for c in cat.search("4k")["channels"]] == ["UK: SKY SPORTS F1 4K"]
+
+    # Xtream: non-numeric max_connections, special chars in credentials, HTTP error scrubbing
+    special_user, special_pw = "u@name/1", "sec/ret&pw=9"
+
+    def xtream_handler(request: httpx.Request) -> httpx.Response:
+        action = request.url.params.get("action")
+        if action == "get_live_categories":
+            return httpx.Response(200, json=[{"category_id": "1", "category_name": "UK| SPORTS"}])
+        if action == "get_live_streams":
+            return httpx.Response(
+                200, json=[{"stream_id": 42, "name": "Sky Sports 1", "category_id": "1"}]
+            )
+        if request.url.params.get("fail") == "1":
+            return httpx.Response(503, text="down")
+        return httpx.Response(
+            200,
+            json={
+                "user_info": {
+                    "auth": 1,
+                    "status": "active",
+                    "max_connections": "unlimited",
+                    "active_cons": "unknown",
+                }
+            },
+        )
+
+    xc = live.Catalog(tmp_path / "xt", client=httpx.Client(transport=httpx.MockTransport(xtream_handler)))
+    assert xc.import_xtream(SERVER, special_user, special_pw) == 1
+    assert "/u%40name%2F1/sec%2Fret%26pw%3D9/42.ts" in xc.channels[0]["url"]
+    assert xc.max_connections == 1
+    assert xc.status()["active"] is True
+
+    # Force HTTPStatusError during status() and verify credentials are never exposed
+    def err_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, request=request)
+
+    xc._account = None
+    xc.client = httpx.Client(transport=httpx.MockTransport(err_handler))
+    st = xc.status()
+    assert st["status"] == "Unreachable"
+    assert special_pw not in st["error"] and special_user not in st["error"]
+    assert "sec%2Fret" not in st["error"]
+
+
+def test_guide_resilience_merge_concurrency_and_12digit_time(tmp_path):
+    assert sports._xmltv_time("202612111530 +0100") is not None
+    assert sports._xmltv_time("20261211153000 +0000") is not None
+
+    cat = live.Catalog(tmp_path / "live")
+    ch = live.describe("UK: SKY SPORTS PREMIER LEAGUE HD", "UK| SPORTS", "http://ex/1.ts")
+    cat.replace([ch], "test", guideUrl="https://provider.example/xmltv.php?username=u&password=p")
+
+    rich_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?><tv>'
+        '<channel id="SkySp.PL.HD.uk"><display-name>SkySp PL HD</display-name></channel>'
+        f'<programme start="{time.strftime("%Y%m%d%H%M +0000", time.gmtime(KICKOFF))}" '
+        f'stop="{time.strftime("%Y%m%d%H%M +0000", time.gmtime(KICKOFF + 7200))}" channel="SkySp.PL.HD.uk">'
+        "<title>Live Premier League</title><desc>Full commentary of Arsenal v Chelsea from Emirates.</desc>"
+        "</programme></tv>"
+    )
+    sparse_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?><tv>'
+        '<channel id="SkySp.PL.HD.uk"><display-name>SkySp PL HD</display-name></channel>'
+        f'<programme start="{time.strftime("%Y%m%d%H%M +0000", time.gmtime(KICKOFF))}" '
+        f'stop="{time.strftime("%Y%m%d%H%M +0000", time.gmtime(KICKOFF + 7200))}" channel="SkySp.PL.HD.uk">'
+        "<title>Premier League</title><desc></desc>"
+        "</programme></tv>"
+    )
+
+    fail_all = False
+    provider_ua = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if fail_all:
+            return httpx.Response(503)
+        if request.url.path == "/bad.xml.gz":
+            return httpx.Response(200, content=b"\x1f\x8bcorrupt-gzip-payload")
+        if request.url.path == "/rich.xml.gz":
+            return httpx.Response(200, content=gzip.compress(rich_xml.encode()))
+        if request.url.host == "provider.example":
+            provider_ua.append(request.headers.get("user-agent"))
+            return httpx.Response(200, content=sparse_xml.encode())
+        return httpx.Response(404)
+
+    g = sports.Guide(
+        tmp_path / "live",
+        cat,
+        ["https://guides.example/bad.xml.gz", "https://guides.example/rich.xml.gz"],
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    g.refresh()
+    # corrupt gzip didn't abort rich guide, sparse provider didn't clobber rich desc, UA sent
+    assert len(g.data["sources"]) == 3 and not g.data["sources"][0]["ok"]
+    assert provider_ua == [live.AGENT]
+    prog = g.programmes(ch["id"])[0]
+    assert "Arsenal v Chelsea" in prog[3]
+    saved_updated = g.data["updated"]
+
+    # All-failed refresh preserves previous cached programmes and updated timestamp
+    fail_all = True
+    g.refresh()
+    assert g.programmes(ch["id"]) and g.data["updated"] == saved_updated
+    assert all(not s["ok"] for s in g.data["sources"])
+
+    # Pending refresh triggered while running executes a follow-up pass
+    fail_all = False
+    calls = 0
+    started = threading.Event()
+    release = threading.Event()
+    orig = g._refresh
+
+    def slow_refresh():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            release.wait(timeout=2)
+        return orig()
+
+    g._refresh = slow_refresh
+    t = threading.Thread(target=g.refresh)
+    t.start()
+    assert started.wait(timeout=2)
+    g.refresh()  # queued as pending while first pass is running
+    release.set()
+    t.join(timeout=5)
+    assert calls == 2
+
+
+def test_fixtures_rollover_ufc_f1_sport_words_and_teams(tmp_path):
+    # Month/year rollover TTL uses calendar date difference, not integer YYYYMMDD subtraction
+    now_date = datetime.now(UTC).date()
+    yesterday_str = (now_date - timedelta(days=1)).strftime("%Y%m%d")
+    old_day_str = (now_date - timedelta(days=5)).strftime("%Y%m%d")
+    # Inject a pre-cached entry aged 400s: yesterday (delta=1 -> TTL 300s) must miss, old_day (TTL 3h) hits
+    calls: list[str] = []
+
+    def fx_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        calls.append(path)
+        day = request.url.params.get("dates")
+        if "mma/ufc" in path and day == datetime.fromtimestamp(KICKOFF, UTC).strftime("%Y%m%d"):
+            return httpx.Response(
+                200,
+                json={
+                    "leagues": [{"name": "UFC"}],
+                    "events": [
+                        {
+                            "id": "ufc900",
+                            "name": "UFC 325: Big Card",
+                            "date": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(KICKOFF)),
+                            "status": {"type": {"state": "in", "shortDetail": "Live"}},
+                            "competitions": [
+                                {
+                                    "id": "bout1",
+                                    "status": {"type": {"state": "post", "shortDetail": "Final"}},
+                                    "competitors": [{"athlete": {"displayName": "Fighter A"}}],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+        if "racing/f1" in path and day == datetime.fromtimestamp(KICKOFF, UTC).strftime("%Y%m%d"):
+            return httpx.Response(
+                200,
+                json={
+                    "leagues": [{"name": "Formula 1"}],
+                    "events": [
+                        {
+                            "id": "f1gp",
+                            "name": "Monaco Grand Prix",
+                            "date": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(KICKOFF)),
+                            "competitions": [
+                                {"id": "c1", "date": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(KICKOFF))},
+                                {"id": "c2", "date": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(KICKOFF + 3600))},
+                            ],
+                        },
+                        {
+                            "id": "f1bad",
+                            "name": "Missing Date GP",
+                            "date": None,
+                            "competitions": [{"id": "bad", "date": None}],  # None date must not raise TypeError
+                        },
+                    ],
+                },
+            )
+        if "soccer/ger.1" in path and day == datetime.fromtimestamp(KICKOFF, UTC).strftime("%Y%m%d"):
+            return httpx.Response(
+                200,
+                json={
+                    "leagues": [{"name": "German Bundesliga"}],
+                    "events": [
+                        {
+                            "id": "ger1",
+                            "name": "1. FC Köln vs PSG",
+                            # Started 30m before day boundary to test midnight rollover inclusion
+                            "date": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(KICKOFF - KICKOFF % 86400 - 1800)),
+                            "status": {"type": {"state": "in", "shortDetail": "35'"}},
+                            "competitions": [
+                                {
+                                    "competitors": [
+                                        {
+                                            "homeAway": "home",
+                                            "score": "1",
+                                            "team": {"displayName": "1. FC Köln", "shortDisplayName": "Köln", "name": "Köln"},
+                                        },
+                                        {
+                                            "homeAway": "away",
+                                            "score": "0",
+                                            "team": {"displayName": "PSG", "shortDisplayName": "PSG", "name": "PSG"},
+                                        },
+                                    ]
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"leagues": [], "events": []})
+
+    fx = sports.Fixtures(
+        client=httpx.Client(transport=httpx.MockTransport(fx_handler)),
+        leagues=[
+            ("mma/ufc", "combat", 5),
+            ("racing/f1", "formula-1", 2),
+            ("soccer/ger.1", "bundesliga", 2),
+        ],
+    )
+    fx.cache[yesterday_str] = (time.time() - 400, [])
+    fx.cache[old_day_str] = (time.time() - 400, [{"id": "cached-old"}])
+    assert fx.day(old_day_str) == [{"id": "cached-old"}]
+    calls.clear()
+    fx.day(yesterday_str)
+    assert len(calls) == 3  # yesterday expired after 300s
+
+    # Test sport_of fixes
+    assert sports.sport_of("Copa del Rey: Barcelona v Real") == "Football"
+    assert sports.sport_of("Boxing Day Football: Arsenal v West Ham") == "Football"
+    assert sports.sport_of("Swiss Super League Football") == "Football"
+    assert sports.sport_of("Bundesliga Wiederholung") is not None
+    assert sports.NOT_LIVE_RE.search("Bundesliga Wiederholung")
+    assert sports.NOT_LIVE_RE.search("Eredivisie Samenvatting")
+
+    # Schedule matching: UFC card stays live, F1 sessions don't collide, F1/UFC match guide & don't duplicate,
+    # 1. FC Koln + PSG match, midnight-rollover live fixture appears, guide IDs are deterministic.
+    cat = live.Catalog(tmp_path / "live")
+    ch_f1 = live.describe("UK: SKY SPORTS F1 HD", "UK| SPORTS", "http://ex/f1.ts")
+    ch_ufc = live.describe("UK: TNT SPORTS UFC HD", "UK| SPORTS", "http://ex/ufc.ts")
+    ch_de = live.describe("DE: SKY SPORT BUNDESLIGA 1 HD", "DE| SPORT", "http://ex/bl.ts")
+    cat.replace([ch_f1, ch_ufc, ch_de], "test")
+
+    day = KICKOFF - KICKOFF % 86400
+    g = sports.Guide(tmp_path / "live", cat, [])
+    g.data["programmes"] = {
+        ch_f1["id"]: [[KICKOFF, KICKOFF + 3600, "Live Formula 1 Monaco Grand Prix", "Practice session"]],
+        ch_ufc["id"]: [[KICKOFF, KICKOFF + 7200, "Live UFC 325", "Main card"]],
+        ch_de["id"]: [[day - 1800, day + 5400, "Live: Koln v PSG", "Bundesliga"]],
+    }
+
+    events = sports.schedule(g, fx, cat, day, day + 86400, now=day + 600)
+    ufc_ev = next(e for e in events if e["id"] == "espn:ufc900")
+    assert ufc_ev["state"] == "live"  # NOT finished from bout 1
+    assert [c["id"] for c in ufc_ev["channels"] if c["source"] == "guide"] == [ch_ufc["id"]]
+
+    f1_evs = [e for e in events if e["id"].startswith("espn:f1gp:")]
+    assert {e["id"] for e in f1_evs} == {"espn:f1gp:c1", "espn:f1gp:c2"}
+    assert [c["id"] for c in f1_evs[0]["channels"] if c["source"] == "guide"] == [ch_f1["id"]]
+
+    koln_ev = next(e for e in events if e["id"] == "espn:ger1")
+    assert [c["id"] for c in koln_ev["channels"] if c["source"] == "guide"] == [ch_de["id"]]
+
+    # No duplicate guide-only events for F1 or UFC since they matched fixtures
+    assert not any(e["source"] == "guide" for e in events)
+
+    # Standalone guide-only live events get deterministic IDs across runs
+    ch_other = live.describe("UK: SKY SPORTS MAIN EVENT HD", "UK| SPORTS", "http://ex/main.ts")
+    cat.replace([ch_other], "test")
+    g.data["programmes"] = {ch_other["id"]: [[day + 3600, day + 7200, "Live Darts", "Premier League Darts"]]}
+    ev1 = sports.schedule(g, None, cat, day, day + 86400, now=day + 600)
+    ev2 = sports.schedule(g, None, cat, day, day + 86400, now=day + 600)
+    assert len(ev1) == 1 and ev1[0]["id"].startswith("guide:") and ev1[0]["id"] == ev2[0]["id"]
+
+
+def test_streams_dead_cleanup_and_hw_to_sw_fallback(tmp_path, monkeypatch):
+    cat = live.Catalog(tmp_path / "live")
+    ch1 = live.describe("Channel One", "UK| SPORTS", "http://ex/1.ts")
+    ch2 = live.describe("Channel Two", "UK| SPORTS", "http://ex/2.ts")
+    cat.replace([ch1, ch2], "test")
+    streams = live.Streams(cat, "ffmpeg", "ffprobe", tmp_path / "rt", hwaccel="qsv", max_transcodes=1)
+    try:
+        hevc_info = {
+            "video": [{"codec": "hevc", "height": 1080, "bit_depth": 8, "pix_fmt": "yuv420p"}],
+            "audio": [{"codec": "aac", "channels": 2}],
+        }
+        monkeypatch.setattr(streams, "probe", lambda c: (hevc_info, False))
+
+        spawned: list[tuple[str, str]] = []
+        created_procs: list = []
+
+        class FakeProc:
+            def __init__(self, code_on_wait):
+                self._code = code_on_wait
+                self._done = threading.Event()
+
+            def wait(self, timeout=None):
+                self._done.wait(timeout=timeout)
+                return self._code
+
+            def poll(self):
+                return self._code if self._done.is_set() else None
+
+            def kill(self):
+                self._done.set()
+
+        def fake_spawn(s):
+            spawned.append((s.channel["id"], s.hwaccel))
+            # First spawn with qsv fails immediately (no segments written); software retry stays alive
+            proc = FakeProc(1 if s.hwaccel == "qsv" else 0)
+            created_procs.append(proc)
+            s.process = proc
+            s.last_spawn = time.time()
+            if s.hwaccel == "qsv":
+                proc._done.set()
+            threading.Thread(target=streams._watch_process, args=(s, proc), daemon=True).start()
+
+        monkeypatch.setattr(streams, "_spawn", fake_spawn)
+        s1 = streams.watch(ch1["id"], "1:web")
+        deadline = time.time() + 3
+        while s1.hwaccel != "none" and time.time() < deadline:
+            time.sleep(0.02)
+        assert spawned == [(ch1["id"], "qsv"), (ch1["id"], "none")]
+        assert s1.hwaccel == "none" and s1.error is None
+
+        # Mark s1 dead/errored: get() must not refresh viewers, _check_limit & _for_channel ignore it
+        s1.error = "encoder died"
+        s1.failed_at = time.time() - 40
+        old_seen = s1.viewers["1:web"]
+        assert streams.get(s1.id, "1:web") is s1 and s1.viewers["1:web"] == old_seen
+        s2 = streams.watch(ch2["id"], "2:web")
+        assert s2.id != s1.id
+        # Cleanup drops the failed stream
+        streams.cleanup()
+        assert s1.id not in streams.items
+
+        # Live encodes count toward max_transcodes (s2 uses the 1 conversion slot)
+        ch3 = live.describe("Channel 422", "UK| SPORTS", "http://ex/3.ts")
+        cat.replace([ch1, ch2, ch3], "test")
+        streams.catalog.set_max_connections(3)
+        with pytest.raises(live.Busy, match="conversion slots"):
+            streams.watch(ch3["id"], "3:web")
+
+        # 4:2:2 H.264 broadcast must encode (not stream-copy)
+        streams.max_transcodes = 2
+        h264_422 = {
+            "video": [{"codec": "h264", "height": 1080, "bit_depth": 8, "pix_fmt": "yuv422p"}],
+            "audio": [{"codec": "aac", "channels": 2}],
+        }
+        monkeypatch.setattr(streams, "probe", lambda c: (h264_422, False))
+        s3 = streams.watch(ch3["id"], "3:web")
+        assert s3.video == "encode"
+
+        for p in created_procs:
+            p.kill()
+    finally:
+        streams.stop_all()
+
+
+def test_api_logos_validation_and_live_tv_flag(tmp_path):
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>'
+    gif = b"GIF89a\x01\x00\x01\x00"
+
+    def logo_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/logo.svg":
+            return httpx.Response(200, content=svg, headers={"content-type": "application/octet-stream"})
+        if request.url.path == "/logo.gif":
+            return httpx.Response(200, content=gif, headers={"content-type": "image/gif"})
+        return httpx.Response(404)
+
+    config = Config(
+        database=tmp_path / "data" / "db.sqlite",
+        runtime=tmp_path / "runtime",
+        admin_email=ADMIN["email"],
+        admin_password=ADMIN["password"],
+        metadata_online=False,
+        online_anime=False,
+        scan_interval=0,
+        live_guides=[],
+    )
+    client_http = httpx.Client(transport=httpx.MockTransport(logo_handler))
+    app = create_app(config, background=False, live_clients=(client_http, client_http))
+    with TestClient(app) as client:
+        assert client.post("/api/login", json=ADMIN).status_code == 200
+        assert client.get("/api/me").json()["live_tv"] is True
+        ch_svg = live.describe("SVG Sport", "UK| SPORTS", "http://ex/svg.ts", logo="http://logos.example/logo.svg")
+        ch_gif = live.describe("GIF Sport", "UK| SPORTS", "http://ex/gif.ts", logo="http://logos.example/logo.gif")
+        ch_extra = live.describe("Extra Sport", "UK| SPORTS", "http://ex/extra.ts")
+        app.state.live.replace([ch_svg, ch_gif, ch_extra], "test")
+
+        # Logos work even with METADATA_ONLINE=false and return detected MIME types
+        r_svg = client.get(f"/api/live/logo/{ch_svg['id']}")
+        assert r_svg.status_code == 200 and r_svg.headers["content-type"].startswith("image/svg+xml")
+        r_gif = client.get(f"/api/live/logo/{ch_gif['id']}")
+        assert r_gif.status_code == 200 and r_gif.headers["content-type"].startswith("image/gif")
+
+        # Negative limit clamped to 1 (not negative slice), invalid max_connections & schedule rejected
+        res_neg = client.get("/api/live/channels?limit=-1").json()
+        assert res_neg["total"] == 3 and len(res_neg["channels"]) == 1
+        assert client.post("/api/admin/live/settings", json={"max_connections": None}).status_code == 400
+        assert client.get("/api/live/schedule?start=1e12&end=1e12").status_code == 400
+
+    # LIVE_TV=false exposes live_tv=False in /api/me and skips starting live services
+    off_cfg = Config(
+        database=tmp_path / "off" / "db.sqlite",
+        runtime=tmp_path / "off_rt",
+        metadata_online=False,
+        admin_email=ADMIN["email"],
+        admin_password=ADMIN["password"],
+        live_tv=False,
+    )
+    with TestClient(create_app(off_cfg, background=False)) as client:
+        client.post("/api/login", json=ADMIN)
+        assert client.get("/api/me").json()["live_tv"] is False
+        assert client.app.state.streams is None
+

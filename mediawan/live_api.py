@@ -1,10 +1,13 @@
 """HTTP routes for live sports (channels, schedule, live streams) and their admin page."""
 
+import hashlib
 import logging
-import re
+import math
+import secrets
 import threading
 import time
 
+import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
@@ -17,13 +20,33 @@ log = logging.getLogger("mediawan.live")
 
 
 def _scrub(text: str) -> str:
-    return re.sub(r"(username|password)=[^&'\s]+", r"\1=…", str(text))
+    return live._scrub_text(str(text))
+
+
+def image_mime(head: bytes) -> str | None:
+    if head.startswith(b"\x89PNG"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    trimmed = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    if trimmed.startswith(b"<svg") or (trimmed.startswith(b"<?xml") and b"<svg" in trimmed):
+        return "image/svg+xml"
+    return None
 
 
 def start(state, config: Config, background: bool, client=None, fixtures_client=None):
     """Create the live TV services on app start-up."""
     # httpx logs every request URL at INFO, and an Xtream provider's URLs carry its password.
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    state.guide_stop = threading.Event()
+    state._live_owned_clients = []
+    if not config.live_tv:
+        state.live = state.guide = state.fixtures = state.streams = None
+        return
     folder = config.live_dir or config.database.parent / "live-tv"
     state.live = live.Catalog(folder, client=client)
     state.guide = sports.Guide(
@@ -33,6 +56,10 @@ def start(state, config: Config, background: bool, client=None, fixtures_client=
         client=client,
     )
     state.fixtures = sports.Fixtures(client=fixtures_client) if config.live_fixtures else None
+    if client is None:
+        state._live_owned_clients.extend([state.live.client, state.guide.client])
+    if fixtures_client is None and state.fixtures:
+        state._live_owned_clients.append(state.fixtures.client)
     state.streams = live.Streams(
         state.live,
         config.ffmpeg,
@@ -44,7 +71,6 @@ def start(state, config: Config, background: bool, client=None, fixtures_client=
         ),
         max_transcodes=config.max_transcodes,
     )
-    state.guide_stop = threading.Event()
     if background and config.live_tv:
 
         def loop():
@@ -61,7 +87,13 @@ def start(state, config: Config, background: bool, client=None, fixtures_client=
 
 def stop(state):
     state.guide_stop.set()
-    state.streams.stop_all()
+    if state.streams:
+        state.streams.stop_all()
+    for c in getattr(state, "_live_owned_clients", []):
+        try:
+            c.close()
+        except (httpx.HTTPError, OSError) as error:
+            log.debug("Closing live HTTP client failed: %s", error)
 
 
 def routes(app: FastAPI, config: Config, art):
@@ -81,6 +113,11 @@ def routes(app: FastAPI, config: Config, art):
         if not config.live_tv:
             return {"enabled": False}
         s = request.app.state
+        with s.streams.lock:
+            active = [x for x in s.streams.items.values() if not x.error and not x.stopped]
+            watching = [
+                {"channel": live.public(x.channel), "viewers": len(x.viewers)} for x in active
+            ]
         return {
             "enabled": True,
             "channels": len(s.live.channels),
@@ -91,10 +128,7 @@ def routes(app: FastAPI, config: Config, art):
                 "updated": s.guide.data.get("updated") or None,
                 "channels": len(s.guide.data["programmes"]),
             },
-            "watching": [
-                {"channel": live.public(x.channel), "viewers": len(x.viewers)}
-                for x in s.streams.items.values()
-            ],
+            "watching": watching,
         }
 
     @app.get("/api/live/channels")
@@ -103,7 +137,7 @@ def routes(app: FastAPI, config: Config, art):
         user=Depends(current_user),
     ):  # fmt: skip
         s = st(request)
-        found = s.live.search(q, language, min(limit, 200), max(offset, 0))
+        found = s.live.search(q, language, max(1, min(limit, 200)), max(offset, 0))
         for c in found["channels"]:
             c["now"] = s.guide.now(c["id"])
         return found
@@ -113,11 +147,18 @@ def routes(app: FastAPI, config: Config, art):
         request: Request, start: float, end: float, language: str = "", user=Depends(current_user)
     ):
         s = st(request)
-        if not 0 < end - start <= 3 * 86400:
+        if (
+            not (math.isfinite(start) and math.isfinite(end))
+            or not (0 <= start < 4102444800)
+            or not (0 < end - start <= 3 * 86400)
+        ):
             raise HTTPException(400, "Ask for at most three days at a time")
-        events = await run_in_threadpool(
-            sports.schedule, s.guide, s.fixtures, s.live, start, end, language
-        )
+        try:
+            events = await run_in_threadpool(
+                sports.schedule, s.guide, s.fixtures, s.live, start, end, language
+            )
+        except (OSError, OverflowError, ValueError) as error:
+            raise HTTPException(400, str(error)) from error
         return {"events": events, "guide_updated": s.guide.data.get("updated") or None}
 
     @app.get("/api/live/channels/{channel_id}/guide")
@@ -168,6 +209,7 @@ def routes(app: FastAPI, config: Config, art):
             },
             "url": f"/api/live/stream/{stream.id}/index.m3u8",
             "session": None,
+            "hwaccel": stream.hwaccel if stream.video == "encode" else "none",
             "start": 0.0,
             "position": 0.0,
             "duration": 0,
@@ -194,17 +236,25 @@ def routes(app: FastAPI, config: Config, art):
             raise HTTPException(404, "This live stream has ended")
         path = stream.dir / name
         if name == "index.m3u8":
-            try:
-                text = path.read_text(errors="ignore")
-            except OSError as error:
-                raise HTTPException(404, "Not ready") from error
+            text = None
+            for attempt in range(3):
+                try:
+                    text = path.read_text(errors="ignore")
+                    break
+                except OSError as error:
+                    if attempt == 2:
+                        raise HTTPException(404, "Not ready") from error
+                    time.sleep(0.03)
             return Response(
                 text,
                 media_type="application/vnd.apple.mpegurl",
                 headers={"Cache-Control": "no-store"},
             )
-        if not path.exists():
-            raise HTTPException(404, "Segment gone")
+        try:
+            if not path.is_file():
+                raise HTTPException(404, "Segment gone")
+        except OSError as error:
+            raise HTTPException(404, "Segment gone") from error
         return FileResponse(path, media_type="video/mp2t")
 
     @app.post("/api/live/streams/{sid}/ping")
@@ -226,24 +276,62 @@ def routes(app: FastAPI, config: Config, art):
         st(request).streams.leave(sid, viewer(user, client))
         return {"ok": True}
 
+    def _logo(s, url: str | None):
+        if not url or not url.startswith(("http://", "https://")):
+            raise HTTPException(404, "No logo")
+        target = s.metadata.art_dir / (hashlib.sha1(url.encode()).hexdigest() + ".img")
+        if not target.exists():
+            try:
+                response = s.live.client.get(url)
+                response.raise_for_status()
+            except httpx.HTTPError as error:
+                raise HTTPException(404, "No logo") from error
+            content = response.content
+            ctype = response.headers.get("content-type", "").split(";")[0].strip().lower()
+            if not content or not (
+                ctype.startswith("image/") or image_mime(content[:512]) is not None
+            ):
+                raise HTTPException(404, "No logo")
+            s.metadata.art_dir.mkdir(parents=True, exist_ok=True)
+            partial = target.with_name(f"{target.stem}.{secrets.token_hex(4)}.part")
+            partial.write_bytes(content)
+            partial.replace(target)
+        try:
+            with open(target, "rb") as f:
+                head = f.read(512)
+        except OSError as error:
+            raise HTTPException(404, "No logo") from error
+        kind = image_mime(head) or "image/jpeg"
+        return FileResponse(
+            target, media_type=kind, headers={"Cache-Control": "private, max-age=604800"}
+        )
+
     @app.get("/api/live/logo/{channel_id}")
     def logo(channel_id: str, request: Request, user=Depends(current_user)):
         s = st(request)
         channel = s.live.by_id.get(channel_id)
         if not channel or not channel.get("logo"):
             raise HTTPException(404, "No logo")
-        return art(s, channel["logo"])
+        return _logo(s, channel["logo"])
 
     # ---- admin --------------------------------------------------------------------------
 
     def overview(s) -> dict:
         data = s.live.data
+        account = s.live.status() if s.live.channels else None
+        if account and account.get("error"):
+            account = {
+                **account,
+                "error": live._scrub_text(_scrub(account["error"]), s.live.account()),
+            }
+        with s.streams.lock:
+            streams = [x.public() for x in s.streams.items.values()]
         return {
             "name": data.get("name"),
             "imported": data.get("importedAt"),
             "channels": len(s.live.channels),
             "max_connections": s.live.max_connections,
-            "account": s.live.status() if s.live.channels else None,
+            "account": account,
             "guide": {
                 "updated": s.guide.data.get("updated") or None,
                 "running": s.guide.running,
@@ -256,7 +344,7 @@ def routes(app: FastAPI, config: Config, art):
                 "channels": len(s.guide.data["programmes"]),
             },
             "fixtures": bool(s.fixtures),
-            "streams": [x.public() for x in s.streams.items.values()],
+            "streams": streams,
             "folder": str(s.live.folder),
         }
 
@@ -265,24 +353,39 @@ def routes(app: FastAPI, config: Config, art):
         s = st(request)
         return await run_in_threadpool(overview, s)
 
+    def _refresh_guide(s):
+        try:
+            s.guide.refresh()
+        except Exception as error:  # noqa: BLE001 - background thread
+            log.error("Guide refresh failed: %s", _scrub(error))
+
     def _after_import(s):
-        threading.Thread(target=s.guide.refresh, daemon=True).start()
+        with s.streams.lock:
+            stale = [
+                sid
+                for sid, stream in s.streams.items.items()
+                if stream.channel["id"] not in s.live.by_id
+            ]
+        for sid in stale:
+            s.streams.stop(sid)
+        threading.Thread(target=_refresh_guide, args=(s,), daemon=True).start()
 
     @app.post("/api/admin/live/xtream")
     async def import_xtream(request: Request, body: dict = Body(...), _=Depends(admin_user)):
         s = st(request)
         account = s.live.account() or {}
+        server = str(body.get("server") or "").strip().rstrip("/")
         password = body.get("password") or (
-            account.get("password") if body.get("server") == account.get("server") else ""
+            account.get("password") if server == account.get("server") else ""
         )
-        if not (body.get("server") and body.get("username") and password):
+        if not (server and body.get("username") and password):
             raise HTTPException(400, "Enter the server, username and password")
         try:
             count = await run_in_threadpool(
                 s.live.import_xtream,
-                body["server"],
-                body["username"],
-                password,
+                server,
+                str(body["username"]),
+                str(password),
                 bool(body.get("everything")),
             )
         except Exception as error:  # network trouble reads better than a 500
@@ -306,7 +409,11 @@ def routes(app: FastAPI, config: Config, art):
     def live_settings(request: Request, body: dict = Body(...), _=Depends(admin_user)):
         s = st(request)
         if "max_connections" in body:
-            s.live.set_max_connections(int(body["max_connections"]))
+            try:
+                value = int(body["max_connections"])
+            except (TypeError, ValueError) as error:
+                raise HTTPException(400, "Enter a whole number for max connections") from error
+            s.live.set_max_connections(value)
         return {"max_connections": s.live.max_connections}
 
     @app.post("/api/admin/live/guide")
@@ -315,7 +422,7 @@ def routes(app: FastAPI, config: Config, art):
         if not s.live.channels:
             raise HTTPException(409, "Import channels first")
         if not s.guide.running:
-            threading.Thread(target=s.guide.refresh, daemon=True).start()
+            threading.Thread(target=_refresh_guide, args=(s,), daemon=True).start()
         return {"started": True}
 
     @app.delete("/api/admin/live/streams/{sid}")

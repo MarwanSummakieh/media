@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import time
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -301,7 +302,7 @@ class Metadata:
         if not response.headers.get("content-type", "").startswith("image/"):
             return None
         self.art_dir.mkdir(parents=True, exist_ok=True)
-        partial = target.with_suffix(".part")
+        partial = target.with_name(f"{target.stem}.{secrets.token_hex(4)}.part")
         partial.write_bytes(response.content)
         partial.replace(target)
         return target

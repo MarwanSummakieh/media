@@ -16,6 +16,7 @@ Channels that merely carry a competition (a "Sky Sport Bundesliga 3") are offere
 
 import bisect
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ import threading
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -68,9 +70,11 @@ LIVE_RE = re.compile(
 )
 NOT_LIVE_RE = re.compile(
     r"highlight|replay|review|magazine|preview|classic|rewind|repeat|best of|news|reloaded"
-    r"|\bshow\b|studio|daily|weekly|goals|countdown|build-up|ملخص|إعادة|اعادة",
+    r"|\bshow\b|studio|daily|weekly|goals|countdown|build-up|ملخص|إعادة|اعادة"
+    r"|wiederholung|zusammenfassung|magazin|herhaling|samenvatting|vorbericht|nachbericht",
     re.IGNORECASE,
 )
+_LATIN_RE = re.compile(r"[a-z]", re.IGNORECASE)
 
 
 def _fold(text: str) -> str:
@@ -79,14 +83,19 @@ def _fold(text: str) -> str:
     return " " + " ".join(re.sub(r"[^\w]+", " ", text).split()) + " "
 
 
-def _xmltv_time(value: str) -> float | None:
-    m = re.match(r"(\d{14})\s*([+-]\d{4})?", value or "")
+def _xmltv_time(value: str | None) -> float | None:
+    m = re.match(r"(\d{14}|\d{12})(?!\d)\s*([+-]\d{4})?", (value or "").strip())
     if not m:
         return None
-    moment = datetime.strptime(m.group(1), "%Y%m%d%H%M%S")
-    offset = m.group(2) or "+0000"
-    sign = 1 if offset[0] == "+" else -1
-    tz = timezone(sign * timedelta(hours=int(offset[1:3]), minutes=int(offset[3:5])))
+    raw = m.group(1)
+    fmt = "%Y%m%d%H%M%S" if len(raw) == 14 else "%Y%m%d%H%M"
+    try:
+        moment = datetime.strptime(raw, fmt)
+        offset = m.group(2) or "+0000"
+        sign = 1 if offset[0] == "+" else -1
+        tz = timezone(sign * timedelta(hours=int(offset[1:3]), minutes=int(offset[3:5])))
+    except ValueError:
+        return None
     return moment.replace(tzinfo=tz).timestamp()
 
 
@@ -114,6 +123,23 @@ def regions_fit(provider: str, guide: str | None) -> bool:
 # ---- TV guides ---------------------------------------------------------------------------
 
 
+def _merge_programme(
+    slot: dict[float, list], start: float, stop: float, title: str, desc: str
+) -> None:
+    """Insert or replace a programme slot, preferring Latin titles and fuller descriptions."""
+    existing = slot.get(start)
+    if existing is None:
+        slot[start] = [start, stop, title, desc]
+        return
+    _, _, old_title, old_desc = existing
+    new_latin = bool(_LATIN_RE.search(title))
+    old_latin = bool(_LATIN_RE.search(old_title))
+    if (new_latin and not old_latin) or (
+        new_latin == old_latin and len(title) + len(desc) > len(old_title) + len(old_desc)
+    ):
+        slot[start] = [start, stop, title, desc]
+
+
 class Guide:
     """Programmes for the provider's channels, merged from every guide and saved in guide.json."""
 
@@ -127,12 +153,14 @@ class Guide:
         )  # fmt: skip
         self.lock = threading.Lock()
         self.running = False
+        self._pending = False
         self.data: dict = {}
         try:
             self.data = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.data = {}
-        if "programmes" not in self.data:  # v2's guide.json has another shape: start afresh
+        # v2's guide.json has another shape: start afresh
+        if not isinstance(self.data, dict) or not isinstance(self.data.get("programmes"), dict):
             self.data = {"programmes": {}, "updated": 0, "sources": []}
 
     def all_sources(self) -> list[str]:
@@ -155,12 +183,26 @@ class Guide:
     def refresh(self) -> dict:
         with self.lock:
             if self.running:
+                self._pending = True
                 return self.data
             self.running = True
+            self._pending = False
+        completed = False
         try:
-            return self._refresh()
+            while True:
+                with self.lock:
+                    self._pending = False
+                data = self._refresh()
+                with self.lock:
+                    if not self._pending:
+                        self.running = False
+                        completed = True
+                        return data
         finally:
-            self.running = False
+            if not completed:
+                with self.lock:
+                    self.running = False
+                    self._pending = False
 
     def _refresh(self) -> dict:
         index: dict[str, list[dict]] = {}
@@ -177,21 +219,31 @@ class Guide:
             try:
                 matched, count = self._read(url, index, by_epg, programmes, lo, hi)
                 report.append({"url": shown, "ok": True, "channels": matched, "programmes": count})
-            except (httpx.HTTPError, OSError, EOFError, ET.ParseError, ValueError) as error:
+            except (
+                httpx.HTTPError,
+                OSError,
+                EOFError,
+                ET.ParseError,
+                ValueError,
+                zlib.error,
+            ) as error:
                 # One broken guide must not lose the others.
                 # httpx puts the full URL in its messages; the provider's has the password.
                 reason = str(error).replace(url, shown).split("\n")[0]
                 reason = re.sub(r"(username|password)=[^&'\s]+", r"\1=…", reason)
                 log.warning("Guide %s failed: %s", shown, reason)
                 report.append({"url": shown, "ok": False, "error": reason[:200]})
-        self.data = {
-            "updated": time.time(),
-            "sources": report,
-            "programmes": {
-                cid: sorted(by_start.values(), key=lambda p: p[0])
-                for cid, by_start in programmes.items()
-            },
-        }
+        if report and not any(r["ok"] for r in report) and self.data.get("programmes"):
+            self.data = {**self.data, "sources": report}
+        else:
+            self.data = {
+                "updated": time.time(),
+                "sources": report,
+                "programmes": {
+                    cid: sorted(by_start.values(), key=lambda p: p[0])
+                    for cid, by_start in programmes.items()
+                },
+            }
         self.folder.mkdir(parents=True, exist_ok=True)
         partial = self.path.with_suffix(".part")
         partial.write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf-8")
@@ -203,9 +255,11 @@ class Guide:
         return self.data
 
     def _read(self, url, index, by_epg, programmes, lo, hi) -> tuple[int, int]:
+        local_progs: dict[str, dict[float, list]] = {}
+        headers = {"User-Agent": live.AGENT} if url == self.catalog.data.get("guideUrl") else None
         with tempfile.TemporaryDirectory() as tmp:
             raw = Path(tmp) / "guide"
-            with self.client.stream("GET", url) as response:
+            with self.client.stream("GET", url, headers=headers) as response:
                 response.raise_for_status()
                 with open(raw, "wb") as out:
                     out.writelines(response.iter_bytes(1 << 16))
@@ -213,8 +267,13 @@ class Guide:
                 gz = f.read(2) == b"\x1f\x8b"
             matches: dict[str, list[str]] = {}
             count = 0
+            root = None
             with (gzip.open if gz else open)(raw, "rb") as source:
-                for _, el in ET.iterparse(source):
+                for event, el in ET.iterparse(source, events=("start", "end")):
+                    if event == "start":
+                        if root is None:
+                            root = el
+                        continue
                     if el.tag == "channel":
                         gid = el.get("id") or ""
                         names = [d.text or "" for d in el.findall("display-name")]
@@ -229,6 +288,8 @@ class Guide:
                         if found:
                             matches[gid] = sorted(found)
                         el.clear()
+                        if root is not None:
+                            root.clear()
                     elif el.tag == "programme":
                         targets = matches.get(el.get("channel") or "")
                         start, stop = _xmltv_time(el.get("start")), _xmltv_time(el.get("stop"))
@@ -236,14 +297,17 @@ class Guide:
                             title = (el.findtext("title") or "").strip()
                             desc = (el.findtext("desc") or "").strip()[:300]
                             for cid in targets:
-                                slot = programmes.setdefault(cid, {})
-                                # The same match from two guides (beIN in Arabic and English):
-                                # keep the English title, it is the one fixtures can match.
-                                if start not in slot or re.search(r"[a-z]", title, re.IGNORECASE):
-                                    slot[start] = [start, stop, title, desc]
+                                slot = local_progs.setdefault(cid, {})
+                                _merge_programme(slot, start, stop, title, desc)
                             count += 1
                         el.clear()
-            return len(matches), count
+                        if root is not None:
+                            root.clear()
+        for cid, by_start in local_progs.items():
+            slot = programmes.setdefault(cid, {})
+            for entry in by_start.values():
+                _merge_programme(slot, *entry)
+        return len(matches), count
 
 
 # ---- fixtures ------------------------------------------------------------------------------
@@ -258,21 +322,25 @@ class Fixtures:
 
     def day(self, day: str) -> list[dict]:
         """Every fixture ESPN files under this date (YYYYMMDD, US time)."""
-        today = datetime.now(UTC).strftime("%Y%m%d")
-        ttl = 300 if abs(int(day) - int(today)) <= 1 else 3 * 3600
-        hit = self.cache.get(day)
+        if not self.leagues:
+            return []
+        delta = abs((datetime.strptime(day, "%Y%m%d").date() - datetime.now(UTC).date()).days)
+        ttl = 300 if delta <= 1 else 3 * 3600
+        with self.lock:
+            hit = self.cache.get(day)
         if hit and time.time() - hit[0] < ttl:
             return hit[1]
         with ThreadPoolExecutor(len(self.leagues)) as pool:
-            parts = list(pool.map(lambda lg: self._league(lg, day), self.leagues))
-        events = [e for part in parts for e in part]
-        with self.lock:
-            self.cache[day] = (time.time(), events)
-            for old in [k for k, v in self.cache.items() if time.time() - v[0] > 86400]:
-                del self.cache[old]
+            results = list(pool.map(lambda lg: self._league(lg, day), self.leagues))
+        events = [e for _, part in results for e in part]
+        if any(ok for ok, _ in results):
+            with self.lock:
+                self.cache[day] = (time.time(), events)
+                for old in [k for k, v in self.cache.items() if time.time() - v[0] > 86400]:
+                    del self.cache[old]
         return events
 
-    def _league(self, league: tuple, day: str) -> list[dict]:
+    def _league(self, league: tuple, day: str) -> tuple[bool, list[dict]]:
         path, cid, hours = league
         try:
             response = self.client.get(ESPN.format(path, day))
@@ -280,48 +348,51 @@ class Fixtures:
             data = response.json()
         except (httpx.HTTPError, ValueError) as error:
             log.info("Fixtures for %s on %s unavailable: %s", path, day, error)
-            return []
-        league_name = ((data.get("leagues") or [{}])[0]).get("name") or ""
+            return False, []
+        if not isinstance(data, dict):
+            return False, []
+        league_name = ((data.get("leagues") or [{}])[0] or {}).get("name") or ""
         out = []
+        is_mma = path.startswith("mma/")
+        is_racing = path.startswith("racing/")
         for e in data.get("events") or []:
             sessions = e.get("competitions") or [{}]
-            # A race weekend is several sessions; anything else is one event.
-            for comp in sessions if path.startswith("racing/") else sessions[:1]:
-                when = comp.get("date") or e.get("date")
+            # A race weekend is several sessions; UFC is one card; anything else is one event.
+            for comp in [{}] if is_mma else sessions if is_racing else sessions[:1]:
+                when = e.get("date") if is_mma else (comp.get("date") or e.get("date"))
                 try:
                     start = datetime.fromisoformat(when).timestamp()
-                except (AttributeError, ValueError):
+                except (TypeError, AttributeError, ValueError):
                     continue
-                status = (comp.get("status") or e.get("status") or {}).get("type") or {}
+                raw_status = e.get("status") if is_mma else (comp.get("status") or e.get("status"))
+                status = (raw_status or {}).get("type") or {}
                 teams = []
-                for t in comp.get("competitors") or []:
-                    team = t.get("team") or {}
-                    if not team:
-                        continue
-                    teams.append(
-                        {
-                            "name": team.get("displayName") or team.get("name") or "",
-                            "short": team.get("shortDisplayName") or "",
-                            "nickname": team.get("name") or "",
-                            "logo": team.get("logo"),
-                            "score": t.get("score") if status.get("state") != "pre" else None,
-                            "home": t.get("homeAway") == "home",
-                        }
-                    )
-                teams.sort(key=lambda t: not t["home"])  # home side first
-                session = (
-                    ((comp.get("type") or {}).get("abbreviation") or "")
-                    if path.startswith("racing/")
-                    else ""
-                )
+                if not is_mma:
+                    for t in comp.get("competitors") or []:
+                        team = t.get("team") or {}
+                        if not team:
+                            continue
+                        teams.append(
+                            {
+                                "name": team.get("displayName") or team.get("name") or "",
+                                "short": team.get("shortDisplayName") or "",
+                                "nickname": team.get("name") or "",
+                                "logo": team.get("logo"),
+                                "score": t.get("score") if status.get("state") != "pre" else None,
+                                "home": t.get("homeAway") == "home",
+                            }
+                        )
+                    teams.sort(key=lambda t: not t["home"])  # home side first
+                session = ((comp.get("type") or {}).get("abbreviation") or "") if is_racing else ""
                 title = (
                     f"{teams[0]['name']} v {teams[1]['name']}"
                     if len(teams) == 2
                     else e.get("name") or league_name
                 )
+                comp_id = f":{comp.get('id')}" if is_racing and comp.get("id") else ""
                 out.append(
                     {
-                        "id": f"espn:{e.get('id')}" + (f":{comp.get('id')}" if session else ""),
+                        "id": f"espn:{e.get('id')}{comp_id}",
                         "title": title + (f" · {session}" if session else ""),
                         "competition": cid,
                         "league": league_name,
@@ -334,7 +405,7 @@ class Fixtures:
                         "teams": teams if len(teams) == 2 else [],
                     }
                 )
-        return out
+        return True, out
 
 
 # ---- the schedule ----------------------------------------------------------------------------
@@ -343,7 +414,7 @@ class Fixtures:
 # Checked in order: the first sport whose words appear in a programme's title or description.
 SPORT_WORDS = [
     ("Basketball", r"basket|euroleague|eurocup|\bnba\b|\bbbl\b"),
-    ("Ice hockey", r"hockey|\bnhl\b|\bdel\b|\bshl\b"),
+    ("Ice hockey", r"hockey|\bnhl\b|\bpenny\s+del\b|\beishockey\b|\bdel\s*2\b|\bshl\b"),
     ("American football", r"\bnfl\b|american football|college football|super bowl"),
     (
         "Motorsport",
@@ -351,9 +422,9 @@ SPORT_WORDS = [
     ),
     ("Tennis", r"tennis|\batp\b|\bwta\b|davis cup|billie jean"),
     ("Cricket", r"cricket|\bipl\b|test match|\bt20\b"),
-    ("Rugby", r"rugby|six nations|top 14|super league"),
+    ("Rugby", r"rugby|six nations|top 14|betfred super league|super league rugby"),
     ("Golf", r"\bgolf|\bpga\b|ryder cup|\bopen championship"),
-    ("Combat sports", r"\bufc\b|boxing|boxen|\bmma\b|\bwwe\b|wrestling|ملاكمة"),
+    ("Combat sports", r"\bufc\b|boxing(?!\s+day)|boxen|\bmma\b|\bwwe\b|wrestling|ملاكمة"),
     (
         "Football",
         (
@@ -378,9 +449,13 @@ def _team_names(team: dict) -> list[str]:
     names = {team["name"], team["short"]}
     if len(team.get("nickname") or "") >= 6:
         names.add(team["nickname"])
-    trimmed = re.sub(r"(?i)\b(fc|afc|cf|sc|ac|club|calcio|sv|vfb|vfl|1\.)\b", " ", team["name"])
+    trimmed = re.sub(
+        r"(?i)(?:\b1\.(?=\s|$)|\b(?:fc|afc|cf|sc|ac|club|calcio|sv|vfb|vfl)\b)",
+        " ",
+        team["name"],
+    )
     names.add(trimmed)
-    return [f for f in (_fold(n) for n in names if n) if len(f.strip()) >= 4]
+    return [f for f in (_fold(n) for n in names if n) if len(f.strip()) >= 3]
 
 
 def _mentions(text: str, team: dict) -> bool:
@@ -410,14 +485,17 @@ def schedule(
         seen = set()
         for day in sorted(days):
             for e in fixtures.day(day):
-                if e["id"] not in seen and start <= e["start"] < end:
+                if e["id"] not in seen and (
+                    start <= e["start"] < end
+                    or (e["start"] < start and e["state"] == "live" and start <= now < end)
+                ):
                     seen.add(e["id"])
                     # Copies: the cached fixtures must survive this request's edits.
                     events.append(dict(e, source="fixtures", teams=[dict(t) for t in e["teams"]]))
     channels = catalog.by_id
     # Programmes that start in the asked range (plus slack), text folded once, by start time.
     window = sorted(
-        (p_start, cid, p_stop, title, _fold(f"{title} {desc}"))
+        (p_start, cid, p_stop, title, desc, _fold(f"{title} {desc}"))
         for cid, progs in guide.data["programmes"].items()
         if cid in channels
         for p_start, p_stop, title, desc in progs
@@ -427,18 +505,21 @@ def schedule(
     used: set[tuple[str, float]] = set()  # guide programmes already attached to a fixture
     for e in events:
         confirmed, hit = [], set()
-        if e["teams"]:
-            # A broadcast starts up to 90 minutes before kick-off (build-up) or just after.
-            lo = bisect.bisect_left(starts, e["start"] - 5400)
-            hi = bisect.bisect_right(starts, e["start"] + 1200)
-            for p_start, cid, p_stop, title, text in window[lo:hi]:
-                if cid in hit or p_stop < e["start"] + 600 or NOT_LIVE_RE.search(title):
-                    continue
+        # A broadcast starts up to 90 minutes before kick-off (build-up) or just after.
+        lo = bisect.bisect_left(starts, e["start"] - 5400)
+        hi = bisect.bisect_right(starts, e["start"] + 1200)
+        for p_start, cid, p_stop, title, desc, text in window[lo:hi]:
+            if cid in hit or p_stop < e["start"] + 600 or NOT_LIVE_RE.search(title):
+                continue
+            if e["teams"]:
                 a, b = (_mentions(text, t) for t in e["teams"])
-                if (a and b) or ((a or b) and LIVE_RE.search(title)):
-                    hit.add(cid)
-                    confirmed.append((channels[cid], title))
-                    used.add((cid, p_start))
+                matched = (a and b) or ((a or b) and LIVE_RE.search(title))
+            else:
+                matched = e["competition"] in live.competition_ids(f"{title} {desc}")
+            if matched:
+                hit.add(cid)
+                confirmed.append((channels[cid], title))
+                used.add((cid, p_start))
         ids = {c["id"] for c, _ in confirmed}
         maybe = [
             c
@@ -473,8 +554,9 @@ def schedule(
                     c for c in live.competition_ids(text)
                     if sport in (None, live.competition(c)["sport"])
                 ]  # fmt: skip
+                digest = hashlib.sha1(f"{key[0]}|{int(key[1])}".encode()).hexdigest()[:12]
                 ev = grouped[key] = {
-                    "id": f"guide:{abs(hash(key)) % 10**12}",
+                    "id": f"guide:{digest}",
                     "title": clean or title,
                     "subtitle": _clip(desc, 140),
                     "competition": comps[0] if comps else None,

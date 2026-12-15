@@ -268,7 +268,11 @@ def create_app(
 
     @app.get("/api/me")
     def me(request: Request, user=Depends(current_user)):
-        return {**public(user), "preferences": st(request).library.preferences(user["id"])}
+        return {
+            **public(user),
+            "preferences": st(request).library.preferences(user["id"]),
+            "live_tv": config.live_tv,
+        }
 
     @app.post("/api/me/password")
     def change_password(request: Request, body: dict = Body(...), user=Depends(current_user)):
@@ -1321,14 +1325,12 @@ def create_app(
         path = s.metadata.artwork(url)
         if not path:
             raise HTTPException(404, "No artwork")
-        head = path.read_bytes()[:12]
-        kind = (
-            "image/png"
-            if head.startswith(b"\x89PNG")
-            else "image/webp"
-            if head[8:12] == b"WEBP"
-            else "image/jpeg"
-        )
+        try:
+            with open(path, "rb") as f:
+                head = f.read(512)
+        except OSError as error:
+            raise HTTPException(404, "No artwork") from error
+        kind = live_api.image_mime(head) or "image/jpeg"
         return FileResponse(
             path, media_type=kind, headers={"Cache-Control": "private, max-age=604800"}
         )

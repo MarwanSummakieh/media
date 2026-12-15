@@ -9,6 +9,15 @@ def _paths(value: str) -> list[Path]:
     return [Path(p).resolve() for p in value.split(os.pathsep) if p.strip()]
 
 
+def _guides(value: str | None) -> list[str] | None:
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if raw.lower() in ("none", "false", "off"):
+        return []
+    return [u.strip() for u in raw.split(",") if u.strip()]
+
+
 @dataclass
 class Config:
     database: Path = Path("data/mediawan.sqlite")
@@ -97,11 +106,11 @@ class Config:
             translate_url=env.get("TRANSLATE_URL", ""),
             translate_api_key=env.get("TRANSLATE_API_KEY", ""),
             live_tv=env.get("LIVE_TV", "true") != "false",
-            live_dir=Path(env["LIVE_TV_DIR"]).resolve() if env.get("LIVE_TV_DIR") else None,
-            live_guides=(
-                [u.strip() for u in env["LIVE_GUIDES"].split(",") if u.strip()]
-                if "LIVE_GUIDES" in env
+            live_dir=(
+                Path(env["LIVE_TV_DIR"].strip()).resolve()
+                if (env.get("LIVE_TV_DIR") or "").strip()
                 else None
             ),
+            live_guides=_guides(env.get("LIVE_GUIDES")),
             live_fixtures=env.get("LIVE_FIXTURES", "true") != "false",
         )

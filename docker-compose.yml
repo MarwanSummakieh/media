@@ -30,6 +30,10 @@ services:
       # Offered on every title; missing ones are translated by the libretranslate service.
       SUBTITLE_LANGUAGES: ${SUBTITLE_LANGUAGES:-ar,da,pt}
       TRANSLATE_URL: ${TRANSLATE_URL:-http://libretranslate:5000}
+      LIVE_TV: ${LIVE_TV:-true}
+      LIVE_TV_DIR: ${LIVE_TV_DIR:-}
+      LIVE_GUIDES: ${LIVE_GUIDES:-}
+      LIVE_FIXTURES: ${LIVE_FIXTURES:-true}
     volumes:
       - ${DATA_DIR:-./data}:/data
       - ${MEDIA_DIR:-./media}:/media:ro # Mediawan never writes to your media...
