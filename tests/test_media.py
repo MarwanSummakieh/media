@@ -387,3 +387,20 @@ def test_subtitles_to_vtt(clips, tmp_path):
     vtt_file = tmp_path / "film.vtt"
     vtt_file.write_text("WEBVTT\n", encoding="utf-8")
     assert subs.sidecar({"id": 5, "path": str(vtt_file), "format": "vtt"}) == vtt_file
+
+
+def test_a_probe_that_times_out_says_so_without_the_command_line(monkeypatch):
+    import subprocess
+
+    from mediawan import media
+
+    def slow(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+    monkeypatch.setattr(media.subprocess, "run", slow)
+    try:
+        media.probe("ffprobe", "http://vpn:8792/file/token/Some%20Episode.mkv")
+    except RuntimeError as error:
+        assert str(error) == "ffprobe did not finish within 120 s"
+    else:
+        raise AssertionError("no error")

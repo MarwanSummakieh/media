@@ -17,7 +17,8 @@ GiB, MiB = 1073741824, 1048576
 
 
 class FakeSidecar:
-    """Swarms by info hash: when the file list arrives, which files there are, or a refusal."""
+    """Swarms by info hash: when the file list arrives, which files there are, how much of the
+    file's head and tail is here (ready), or a refusal."""
 
     enabled = True
     url = "http://fake"
@@ -42,7 +43,8 @@ class FakeSidecar:
         meta = swarm.get("metadata") is not None and since >= swarm["metadata"]
         return {"hash": info_hash, "peers": swarm.get("peers", 3) if meta or swarm.get("peers") else 0,
                 "has_metadata": meta, "download_rate": 1000, "error": None,
-                "selected": [{"index": 0, "ready_fraction": 1.0, "buffered_ahead": 5 * MiB, "downloaded": MiB,
+                "selected": [{"index": 0, "ready_fraction": swarm.get("ready", 1.0), "buffered_ahead": 5 * MiB,
+                              "downloaded": MiB,
                               "waiting": False}] if meta else []}  # fmt: skip
 
     def select(self, info_hash, index, name, mode):
@@ -196,6 +198,61 @@ def test_when_every_release_is_a_different_film_the_stream_fails_plainly(tmp_pat
     assert status["state"] == "failed" and status["error"]["reason"] == "wrong-film"
     assert "different film with the same name" in status["error"]["message"]
     assert not torrents.options(1, FILM, 0, 0)["qualities"][0]["available"]
+
+
+def test_a_release_whose_start_stops_downloading_is_dropped_for_the_next(tmp_path):
+    stuck = release("a", "Film.2026.1080p.AMZN.WEB-DL.DDP5.1.H.264-GRP", seeders=400)
+    good = release("b", "Film.2026.1080p.NF.WEB-DL.DDP5.1.H.264-OTH", seeders=40)
+    swarms = {stuck["hash"]: {"metadata": 0, "ready": 0.25}, good["hash"]: {"metadata": 0}}
+    probed = []
+    torrents, sidecar, _ = make(tmp_path, lambda *x: [stuck, good], swarms)
+    torrents.timings.stall = 0.3
+    probe = torrents.probe
+    torrents.probe = lambda url: probed.append(url.split("/")[4]) or probe(url)
+    status = wait_done(torrents, torrents.open(1, FILM, 0, 0, 1080, "web"))
+    assert status["state"] == "ready" and status["release"]["hash"] == good["hash"]
+    assert probed == [good["hash"]]  # FFprobe never waited on the stuck file
+    assert "stopped downloading for 0 s (25% of it arrived from 3 peers)" in status["attempts"][0]["reason"]
+    assert status["fallback"]["reason"].startswith("The first choice could not be streamed.")
+    until(lambda: stuck["hash"] in sidecar.removed)
+    # Not a lookalike: it stays on offer.
+    assert torrents.rejected(FILM["id"]) == {}
+
+
+def test_a_file_ffprobe_cannot_read_is_dropped_and_when_none_can_the_reason_is_readable(tmp_path):
+    a = release("a", "Film.2026.1080p.AMZN.WEB-DL.DDP5.1.H.264-GRP", seeders=400)
+    b = release("b", "Film.2026.1080p.NF.WEB-DL.DDP5.1.H.264-OTH", seeders=40)
+    torrents, _, _ = make(tmp_path, lambda *x: [a, b], {a["hash"]: {"metadata": 0}, b["hash"]: {"metadata": 0}})
+    probe = torrents.probe
+
+    def flaky(url):
+        if url.split("/")[4] == a["hash"]:
+            raise RuntimeError("ffprobe did not finish within 120 s")
+        return probe(url)
+
+    torrents.probe = flaky
+    status = wait_done(torrents, torrents.open(1, FILM, 0, 0, 1080, "web"))
+    assert status["state"] == "ready" and status["release"]["hash"] == b["hash"]
+
+    def broken(url):
+        raise RuntimeError("ffprobe did not finish within 120 s")
+
+    torrents.probe = broken
+    status = wait_done(torrents, torrents.open(1, SHOW, 1, 1, 1080, "web"))
+    assert status["state"] == "failed" and status["error"]["reason"] == "probe"
+    assert status["error"]["message"] == (
+        "None of the 2 releases tried could be read. FFprobe could not read the video: "
+        "ffprobe did not finish within 120 s"
+    )
+
+
+def test_when_no_release_sends_the_start_the_stream_fails_with_no_peers(tmp_path):
+    a = release("a", "Film.2026.1080p.AMZN.WEB-DL.DDP5.1.H.264-GRP")
+    torrents, _, _ = make(tmp_path, lambda *x: [a], {a["hash"]: {"metadata": 0, "ready": 0.0}})
+    torrents.timings.stall = 0.2
+    status = wait_done(torrents, torrents.open(1, FILM, 0, 0, 1080, "web"))
+    assert status["state"] == "failed" and status["error"]["reason"] == "no-peers"
+    assert status["error"]["message"].startswith("The release did not send the start of the video.")
 
 
 def test_a_film_labelled_with_another_year_is_never_offered(tmp_path):

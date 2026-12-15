@@ -105,21 +105,26 @@ def summarise(raw: dict) -> dict:
     return out
 
 
-def probe(ffprobe: str, path: str | Path) -> dict:
-    result = subprocess.run(
-        [
-            ffprobe,
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-            str(path),
-        ],
-        capture_output=True,
-        timeout=120,
-    )
+def probe(ffprobe: str, path: str | Path, timeout: float = 120) -> dict:
+    try:
+        result = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                str(path),
+            ],
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        # The default message repeats the whole command line, URL and all, and the reason
+        # ("timed out") comes last, where callers that shorten the message cut it off.
+        raise RuntimeError(f"ffprobe did not finish within {round(timeout)} s") from None
     if result.returncode != 0:
         raise RuntimeError(
             result.stderr.decode(errors="replace").strip()[-400:] or "ffprobe failed"

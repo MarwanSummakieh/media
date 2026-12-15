@@ -48,6 +48,9 @@ SINTEL_HASH = "08ada5a7a6183aae1e09d831df6748d566095a10"
 # At most this many files are opened only to look for subtitles before settling for the best
 # one without them; each costs a few seconds of start-up.
 SUBTITLE_CHECKS = 3
+# At most this many releases are given up for sending too little data (or a file FFprobe cannot
+# read) before the stream fails; each costs up to Timings.head of start-up.
+DEAD_RELEASES = 3
 # The languages of the Settings menus (LANGS in app.js), for messages.
 LANGUAGE_NAMES = {"en": "English", "ar": "Arabic", "da": "Danish", "pt": "Portuguese", "fr": "French",
                   "de": "German", "es": "Spanish", "it": "Italian", "ja": "Japanese", "nl": "Dutch",
@@ -74,6 +77,8 @@ class Timings:
     stale: float = 3600  # ...but answered from memory meanwhile, up to this age
     fallback: float = 6  # wait for a file list before racing the next release
     connect: float = 45  # give up on every candidate after this
+    stall: float = 30  # a chosen file whose start gets no new data for this long is given up...
+    head: float = 150  # ...and so is one whose start is still not all here after this
     prepared_idle: float = 75  # a prepared stream nobody looks at is dropped
     playing_idle: float = 240
     failed_linger: float = 60
@@ -740,20 +745,47 @@ class Torrents:
         # over the first of them to answer is accepted without the check. A release the viewer
         # picked by hand is never swapped for subtitles.
         bare: list[dict] = []
+        # Releases that answered with a file list but then sent too little of it, or a file
+        # FFprobe could not read: the next release is tried instead.
+        dead: list[dict] = []
         settled = bool(stream.pinned)
         while not stream.closed:
             self._connect(stream)
             if stream.closed:
                 return
             stream.timings["probing"] = time.time()
-            url = self.sidecar.file_url(stream.file["url"])
-            try:
-                info = self.probe(url)
-            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
-                raise TorrentError(f"FFprobe could not read the video: {media.no_logins(str(error))[:200]}",
-                                   502, "probe") from None  # fmt: skip
+            # FFprobe reads the head and the tail of the file. Waiting for those here, where a
+            # stalled swarm is noticed, is what keeps it from hanging on a range request.
+            problem, kind = self._wait_for_head(stream), "no-peers"
             if stream.closed:
                 return
+            if not problem:
+                url = self.sidecar.file_url(stream.file["url"])
+                try:
+                    info = self.probe(url)
+                except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+                    problem = f"FFprobe could not read the video: {media.no_logins(str(error))[:200]}"
+                    kind = "probe"
+                if stream.closed:
+                    return
+            if problem:
+                current = stream.chosen
+                current.state, current.reason = "failed", problem
+                dead.append({"entry": current.entry, "reason": problem})
+                bare[:] = [b for b in bare if b is not current.entry]  # no longer a file to settle for
+                stream.chosen, stream.file, stream.fallback, stream.subtitles = None, None, None, None
+                self._release_unused(stream)
+                stream.candidates = self._remaining(stream, bare) if len(dead) < DEAD_RELEASES else []
+                if not stream.candidates and bare:  # only files without subtitles are left
+                    stream.candidates, settled = list(bare), True
+                if not stream.candidates:
+                    some = "The release" if len(dead) == 1 else f"None of the {len(dead)} releases tried"
+                    if kind == "no-peers":
+                        lead = f"{some} {'did not send' if len(dead) == 1 else 'sent'} the start of the video."
+                    else:
+                        lead = f"{some} could {'not ' if len(dead) == 1 else ''}be read."
+                    raise TorrentError(f"{lead} {problem}", 504 if kind == "no-peers" else 502, kind)
+                continue
             if not info.get("video"):
                 raise TorrentError("The file has no video stream", 422, "probe")
             mismatch = (
@@ -789,12 +821,7 @@ class Torrents:
             bad.state, bad.reason = "failed", f"A different film with the same name. {mismatch}"
             stream.chosen, stream.file, stream.fallback = None, None, None
             self._release_unused(stream)
-            known = self.rejected(stream.title["id"])
-            failed = {a.hash for a in stream.attempts if a.state == "failed"}
-            stream.candidates = [
-                e for e in stream.ranked
-                if e["release"]["hash"] not in failed | set(known) and not any(e is b for b in bare)
-            ][:4]  # fmt: skip
+            stream.candidates = self._remaining(stream, bare)
             if not stream.candidates and bare:  # only files without subtitles are left
                 stream.candidates, settled = list(bare), True
             if not stream.candidates:
@@ -808,6 +835,10 @@ class Torrents:
             stream.fallback = {"from": summary(wrong["entry"], stream.quality),
                                "to": summary(stream.chosen.entry, stream.quality),
                                "reason": f"The first choice was a different film with the same name. {wrong['reason']}"}  # fmt: skip
+        elif dead and stream.chosen:
+            stream.fallback = {"from": summary(dead[0]["entry"], stream.quality),
+                               "to": summary(stream.chosen.entry, stream.quality),
+                               "reason": f"The first choice could not be streamed. {dead[0]['reason']}"}  # fmt: skip
         elif bare and stream.subtitles and stream.chosen:
             stream.fallback = {"from": summary(bare[0], stream.quality),
                                "to": summary(stream.chosen.entry, stream.quality),
@@ -838,6 +869,44 @@ class Torrents:
             self.sidecar.hint(stream.chosen.hash, stream.file["index"], int(start / duration * size))
         except TorrentError as error:
             log.info("Could not warm the resume point of %s: %s", stream.id, error)
+
+    def _remaining(self, stream: Stream, bare: list[dict]) -> list[dict]:
+        """The next releases to try: not failed, not a different film, not read already."""
+        skip = {a.hash for a in stream.attempts if a.state == "failed"} | set(self.rejected(stream.title["id"]))
+        return [e for e in stream.ranked if e["release"]["hash"] not in skip and not any(e is b for b in bare)][:4]
+
+    def _wait_for_head(self, stream: Stream) -> str | None:
+        """Wait until the chosen file's head and tail (what FFprobe reads) are downloaded. Returns
+        why the release should be given up, or None when they are here. Peers that list the
+        file and then send nothing are common; this is where they are noticed."""
+        attempt, index = stream.chosen, stream.file["index"]
+        started = moved = time.time()
+        best = -1.0
+        while not stream.closed:
+            try:
+                status = self.sidecar.status(attempt.hash)
+            except TorrentError as error:
+                if error.reason in ("vpn", "engine"):
+                    raise
+                return str(error)
+            attempt.status = status  # the progress the player shows while it waits
+            if status.get("error"):
+                return status["error"]
+            selected = next((f for f in status.get("selected") or [] if f.get("index") == index), None)
+            fraction = float((selected or {}).get("ready_fraction") or 0)
+            if selected and (selected.get("ready") or fraction >= 1):
+                return None
+            now = time.time()
+            if fraction > best:
+                best, moved = fraction, now
+            peers = status.get("peers") or 0
+            got = f"{round(max(best, 0) * 100)}% of it arrived from {peers} peer{'s' if peers != 1 else ''}"
+            if now - moved >= self.timings.stall:
+                return f"The start of the video stopped downloading for {round(self.timings.stall)} s ({got})."
+            if now - started >= self.timings.head:
+                return f"The start of the video was still downloading after {round(self.timings.head)} s ({got})."
+            time.sleep(self.timings.poll)
+        return None
 
     def _connect(self, stream: Stream):
         """Start the top candidate; when it has no file list after the fallback wait, race the
