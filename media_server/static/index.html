@@ -5,15 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0c0d0f">
-  <title>Mediawan</title>
+  <title>Media</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <!-- Icon set, drawn for Mediawan: 24px grid, 2px rounded strokes.
+  <!-- Icon set, drawn for Media: 24px grid, 2px rounded strokes.
        Used as <svg class="i"><use href="#i-name"/></svg>. -->
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
-    <!-- The Mediawan mark: a rounded tile with a wave-shaped M -->
+    <!-- The app's mark: a rounded tile with a wave-shaped M -->
     <symbol id="i-logo" viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="7" fill="currentColor"/><path d="M6 16.6V8.3c0-.6.7-.9 1.1-.4L12 13l4.9-5.1c.4-.5 1.1-.2 1.1.4v8.3" fill="none" stroke="#06231e" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6.5h16M4 12h16M4 17.5h16"/></symbol>
     <symbol id="i-home" viewBox="0 0 24 24"><path d="M3.5 10.5 12 3.5l8.5 7"/><path d="M5.5 9v10.5a1 1 0 0 0 1 1H10v-6h4v6h3.5a1 1 0 0 0 1-1V9"/></symbol>
@@ -66,7 +66,7 @@
 
   <header id="topbar">
     <button id="menu-btn" class="icon-btn bare-btn" aria-label="Menu" aria-controls="rail"><svg class="i"><use href="#i-menu"/></svg></button>
-    <a class="brand" href="#/" aria-label="Mediawan home"><svg class="i"><use href="#i-logo"/></svg><b>Mediawan</b></a>
+    <a class="brand" href="#/" aria-label="Media home"><svg class="i"><use href="#i-logo"/></svg><b>Media</b></a>
     <label class="top-search" for="top-q"><svg class="i"><use href="#i-search"/></svg><input id="top-q" type="search" placeholder="Search movies, shows, anime" autocomplete="off" aria-label="Search"></label>
     <span class="grow"></span>
     <a id="top-search-btn" class="icon-btn bare-btn" href="#/search" aria-label="Search"><svg class="i"><use href="#i-search"/></svg></a>
@@ -74,7 +74,7 @@
   </header>
 
   <nav id="rail" aria-label="Main">
-    <div class="rail-brand"><svg class="i"><use href="#i-logo"/></svg><b>Mediawan</b></div>
+    <div class="rail-brand"><svg class="i"><use href="#i-logo"/></svg><b>Media</b></div>
     <a href="#/search" data-route="search" class="rail-search"><svg class="i"><use href="#i-search"/></svg><span>Search</span></a>
     <a href="#/" data-route="home"><svg class="i"><use href="#i-home"/></svg><span>Home</span></a>
     <div class="rail-h"><span>Libraries</span></div>

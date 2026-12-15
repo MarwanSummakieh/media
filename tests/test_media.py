@@ -3,8 +3,8 @@ import time
 
 import pytest
 
-from mediawan import media
-from mediawan.media import Caps, plan
+from media_server import media
+from media_server.media import Caps, plan
 
 from .conftest import needs_ffmpeg
 

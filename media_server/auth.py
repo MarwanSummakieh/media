@@ -10,6 +10,8 @@ from fastapi import Depends, HTTPException, Request
 from .db import Database
 
 SESSION_DAYS = 30
+# The cookie keeps its pre-rename name: renaming it would sign every browser out, and the
+# MarwanOS console client sends and reads "mediawan=" itself.
 COOKIE = "mediawan"
 
 

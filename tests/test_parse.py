@@ -2,7 +2,7 @@ from pathlib import PurePosixPath as P
 
 import pytest
 
-from mediawan.parse import Parsed, Unplaced, clean, parse_path, subtitle_info, title_key
+from media_server.parse import Parsed, Unplaced, clean, parse_path, subtitle_info, title_key
 
 
 @pytest.mark.parametrize(

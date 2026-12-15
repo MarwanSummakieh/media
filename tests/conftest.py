@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from mediawan.samples import clip
+from media_server.samples import clip
 
 needs_ffmpeg = pytest.mark.skipif(
     not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="FFmpeg is not installed"

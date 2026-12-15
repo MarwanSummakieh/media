@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from mediawan.db import Database
-from mediawan.scanner import Scanner
+from media_server.db import Database
+from media_server.scanner import Scanner
 
 
 def touch(path: Path, data: bytes = b"x" * 64) -> Path:

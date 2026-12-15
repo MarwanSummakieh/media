@@ -15,6 +15,11 @@ Once a release is chosen its file is switched to "download" mode in the torrent 
 from the engine into DOWNLOAD_DIR (the library's TV folder) as
 "<Show>/Season NN/<Show> - SxxEyy.<ext>", or into MOVIE_DOWNLOAD_DIR (the library's Movies
 folder) as "<Movie> (<Year>)/<Movie> (<Year>).<ext>", and a library scan picks it up.
+
+A film that a viewer has been streaming for a few minutes is kept the same way (`keep`), from the
+release they are watching, so it is in the library the next time and is not fetched again. The
+torrent is shared with their stream: nothing is downloaded twice, and the stream goes on when
+the copy is done.
 """
 
 import json
@@ -31,9 +36,12 @@ from .db import Database
 from .parse import normalise
 from .torrent import LABELS, TorrentError, Torrents, summary
 
-log = logging.getLogger("mediawan.downloads")
+log = logging.getLogger("media_server.downloads")
 
 ACTIVE = ("finding", "downloading", "copying")
+# A film streamed for this long is kept in the library. Shorter than this is trying a film out,
+# which should not leave tens of gigabytes behind.
+KEEP_AFTER = 180
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 
 
@@ -41,6 +49,14 @@ class DownloadError(Exception):
     def __init__(self, message: str, status: int = 400):
         super().__init__(message)
         self.status = status
+
+
+class Stalled(DownloadError):
+    """The release's swarm stopped sending data: worth trying another release."""
+
+    def __init__(self, info_hash: str, message: str):
+        super().__init__(message)
+        self.info_hash = info_hash
 
 
 def safe_name(text: str) -> str:
@@ -61,15 +77,22 @@ class Downloads:
         client: httpx.Client | None = None,
         background: bool = True,
         movie_root: Path | None = None,
+        stall: float = 30 * 60,
+        releases: int = 3,
+        keep_after: float = KEEP_AFTER,
     ):
         """title_of(kind, imdb_id) -> the catalog's title (catalog.title). on_saved() runs after
-        each file lands in the library (a scan)."""
+        each file lands in the library (a scan). A release that sends nothing for `stall` seconds
+        is left for another one; a job gives up after `releases` stalled releases."""
         self.db, self.torrents = db, torrents
+        self.stall, self.releases, self.keep_after = stall, releases, keep_after
         self.root = Path(root) if root else None
         self.movie_root = Path(movie_root) if movie_root else None
         self.title_of, self.on_saved, self.poll = title_of, on_saved, poll
         self.client = client or httpx.Client(timeout=httpx.Timeout(30, read=120), follow_redirects=False)
         self.live: dict[int, dict] = {}  # job id -> progress figures while it runs
+        # job id -> the release a viewer is streaming: that job goes first, with that release.
+        self.prefer: dict[int, str] = {}
         self.cancelled: set[int] = set()
         self.wake = threading.Event()
         self.stopping = threading.Event()
@@ -77,7 +100,7 @@ class Downloads:
         # Jobs cut short by a restart start again from the beginning.
         self.db.run(f"UPDATE downloads SET state='queued' WHERE state IN ({','.join('?' * len(ACTIVE))})", *ACTIVE)
         if background and self.enabled:
-            threading.Thread(target=self._loop, name="mediawan-downloads", daemon=True).start()
+            threading.Thread(target=self._loop, name="media-downloads", daemon=True).start()
 
     @property
     def enabled(self) -> bool:
@@ -175,6 +198,39 @@ class Downloads:
         self.wake.set()
         return {"queued": 1, "skipped": 0, "quality": quality, "label": LABELS.get(quality, "")}
 
+    def keep(self, user_id: int, stream) -> bool:
+        """Save the film a viewer is streaming into the library, from the release they are
+        watching, once they have watched it for `keep_after` seconds. Asked on every progress
+        report; queues at most one job per stream. True when it queued one."""
+        if stream.kept or stream.kind != "movie" or not stream.chosen or not self.can_download("movie"):
+            return False
+        played = stream.timings.get("played")
+        if not played or time.time() - played < self.keep_after:
+            return False
+        stream.kept = True
+        title = stream.title
+        if self._have("movie", title["id"]):
+            return False
+        row = self.db.one("SELECT state FROM downloads WHERE imdb_id=? AND season=0 AND episode=0", title["id"])
+        # A cancelled job stays cancelled: that was a decision. A failed one gets another go,
+        # now that the release is evidently playing.
+        if row and row["state"] in ("queued", "done", "cancelled", *ACTIVE):
+            return False
+        now = int(time.time())
+        self.db.run(
+            "INSERT INTO downloads(user_id, kind, imdb_id, show_name, year, season, episode, episode_name, quality, "
+            "state, created, updated) VALUES(?,'movie',?,?,?,0,0,'',?,'queued',?,?) "
+            "ON CONFLICT(imdb_id, season, episode) DO UPDATE SET user_id=excluded.user_id, kind='movie', "
+            "show_name=excluded.show_name, year=excluded.year, quality=excluded.quality, state='queued', "
+            "error=NULL, release=NULL, warnings='[]', path=NULL, updated=excluded.updated",
+            user_id, title["id"], title["name"], title.get("year"), stream.quality, now, now,
+        )  # fmt: skip
+        job = self.db.one("SELECT id FROM downloads WHERE imdb_id=? AND season=0 AND episode=0", title["id"])
+        self.prefer[job["id"]] = stream.chosen.hash
+        log.info("Keeping %s in the library (streamed for %d s)", title["name"], time.time() - played)
+        self.wake.set()
+        return True
+
     def request_season(self, user_id: int, title: dict, season: int) -> dict:
         """Queue every aired episode of a season. TV shows only."""
         off = self.why_off("show")
@@ -232,6 +288,7 @@ class Downloads:
         row = self.db.one("SELECT state FROM downloads WHERE id=?", job_id)
         if not row:
             raise KeyError(job_id)
+        self.prefer.pop(job_id, None)
         if row["state"] in ACTIVE:
             self.cancelled.add(job_id)
             self._set(job_id, state="cancelled")
@@ -255,9 +312,19 @@ class Downloads:
         cols = ", ".join(f"{k}=?" for k in values)
         self.db.run(f"UPDATE downloads SET {cols} WHERE id=?", *values.values(), job_id)
 
+    def next_job(self) -> dict | None:
+        """The next queued job: a film somebody is streaming right now before the rest, while its
+        data is in the engine already."""
+        for job_id in list(self.prefer):
+            job = self.db.one("SELECT * FROM downloads WHERE id=? AND state='queued'", job_id)
+            if job:
+                return job
+            self.prefer.pop(job_id, None)
+        return self.db.one("SELECT * FROM downloads WHERE state='queued' ORDER BY created, season, episode LIMIT 1")
+
     def _loop(self):
         while not self.stopping.is_set():
-            job = self.db.one("SELECT * FROM downloads WHERE state='queued' ORDER BY created, season, episode LIMIT 1")
+            job = self.next_job()
             if not job:
                 self.wake.wait(30)
                 self.wake.clear()
@@ -284,6 +351,7 @@ class Downloads:
         finally:
             self.live.pop(job_id, None)
             self.cancelled.discard(job_id)
+            self.prefer.pop(job_id, None)
 
     def _stopped(self, job_id: int) -> bool:
         return job_id in self.cancelled or self.stopping.is_set()
@@ -318,24 +386,54 @@ class Downloads:
         return folder / f"Season {job['season']:02d}" / f"{name} - S{job['season']:02d}E{job['episode']:02d}{ext}"
 
     def _run(self, job):
-        job_id, user_id = job["id"], job["user_id"]
         kind = job.get("kind") or "show"
-        season, episode = job["season"], job["episode"]
         off = self.why_off(kind)
         if off:
             raise DownloadError(off, 409)
-        self._set(job_id, state="finding", error=None)
+        self._set(job["id"], state="finding", error=None)
         title = self.title_of(kind, job["imdb_id"])
+        # A release whose swarm stalls is left for the next one, up to `self.releases` of them.
+        stalled: dict[str, str] = {}
+        while True:
+            try:
+                self._fetch(job, title, stalled)
+                return
+            except Stalled as error:
+                stalled[error.info_hash] = str(error)
+                if len(stalled) >= self.releases:
+                    raise DownloadError(f"{error} ({len(stalled)} releases tried)") from None
+                log.warning("Download %s: %s; trying another release", job["show_name"], error)
+                self._set(job["id"], state="finding")
+
+    def _fetch(self, job, title: dict, stalled: dict[str, str]):
+        job_id, user_id = job["id"], job["user_id"]
+        kind = job.get("kind") or "show"
+        season, episode = job["season"], job["episode"]
         found = self.torrents.choices(title, season, episode, user_id=user_id)
-        quality = job["quality"]
-        if not found["qualities"].get(quality, {}).get("ranked"):
-            # Fallback if this item has nothing at the originally queued quality.
-            quality = found["default"] if kind == "movie" else found["offered"][0]
-        option = found["qualities"][quality]
-        if not option["ranked"]:
-            raise DownloadError(option["reason"] or f"No {LABELS.get(quality, '')} release is available")
+
+        def usable(q):
+            ranked = found["qualities"].get(q, {}).get("ranked") or []
+            return [e for e in ranked if e["release"]["hash"] not in stalled]
+
+        # The queued quality; else (nothing left there) the usual one; a movie may also take
+        # its other offered quality. A season keeps one quality.
+        order = [job["quality"], found["default"] if kind == "movie" else found["offered"][0]]
+        if kind == "movie":
+            order += found["offered"]
+        quality = next((q for q in order if usable(q)), None)
+        if quality is None:
+            if stalled:
+                raise DownloadError(f"{list(stalled.values())[-1]}, and no other release is listed")
+            q = order[1]
+            reason = found["qualities"].get(q, {}).get("reason")
+            raise DownloadError(reason or f"No {LABELS.get(q, '')} release is available")
+        # A film being kept takes the release its viewer is streaming, while that is on offer.
+        pinned = self.prefer.get(job_id)
+        if pinned and not any(e["release"]["hash"] == pinned for e in usable(quality)):
+            pinned = None
         # Choosing the release is a prepared stream: connect, check the film/episode, read the file.
-        stream = self.torrents.open(user_id, title, season, episode, quality, f"download-{job_id}", "prepare")
+        stream = self.torrents.open(user_id, title, season, episode, quality, f"download-{job_id}", "prepare",
+                                    pinned, exclude=set(stalled))  # fmt: skip
         try:
             while True:
                 if self._stopped(job_id):
@@ -357,7 +455,7 @@ class Downloads:
             # The engine keeps a file that is being downloaded when the stream lets go of it.
             self.torrents.close(stream, "Handed to the download")
         if self._stopped(job_id):
-            self.torrents.sidecar.unselect(info_hash, index)
+            self.torrents.let_go(info_hash, index)
             return
         dest = self._destination(job, filename)
         self._set(job_id, state="downloading", quality=quality, size=size, release=json.dumps(release),
@@ -369,7 +467,8 @@ class Downloads:
             self._set(job_id, state="copying")
             self._copy(job_id, url, dest, size)
         finally:
-            self.torrents.sidecar.unselect(info_hash, index)
+            # Done with the file; a viewer still streaming it keeps it (torrent.py's let_go).
+            self.torrents.let_go(info_hash, index)
         if self._stopped(job_id):
             return
         self._set(job_id, state="done", path=str(dest))
@@ -400,8 +499,9 @@ class Downloads:
                 return
             if done > last:
                 stalled_since, last = time.time(), done
-            elif time.time() - stalled_since > 30 * 60:
-                raise DownloadError("No progress for 30 minutes: the swarm has stalled")
+            elif time.time() - stalled_since > self.stall:
+                minutes = round(self.stall / 60)
+                raise Stalled(info_hash, f"No progress for {minutes} minute{'s' * (minutes != 1)}: the swarm has stalled")
             time.sleep(self.poll)
 
     def _copy(self, job_id: int, url: str, dest: Path, size: int):

@@ -1,6 +1,6 @@
 """Generate small real video files with FFmpeg, for tests and for previewing the UI.
 
-python -m mediawan.samples <folder>     builds a demo library under <folder>
+python -m media_server.samples <folder>     builds a demo library under <folder>
 """
 
 import shutil

@@ -1,8 +1,8 @@
-/* Mediawan v3. One stylesheet for phones, desktops and TVs.
+/* Media v3. One stylesheet for phones, desktops and TVs.
 
    Layout follows the familiar media-server pattern: a top bar, a left sidebar of libraries,
    shelves of posters on Home, poster grids for libraries, and title pages over full-bleed
-   backdrops. Identity is Mediawan's own: the wave-M mark and a teal accent.
+   backdrops. Identity is the app's own: the wave-M mark and a teal accent.
 
    Samsung's 2020 TVs run Chromium 69, so this file avoids what that engine lacks:
    no flexbox `gap` (margins instead), no `aspect-ratio` (padding-top boxes), no `inset`,
@@ -140,6 +140,7 @@ button.small { padding: 0.35em 0.75em; font-size: 0.82rem; }
 .dd .lbl { color: var(--muted); font-weight: 500; margin-right: 0.35em; }
 .dd .i { margin: 0 0 0 0.4em; width: 1.05em; height: 1.05em; color: var(--muted); }
 .dd.on { box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), 0.6); }
+.dd.on:focus-visible { box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), 0.6), 0 0 0 2px var(--bg), 0 0 0 4px #fff; }
 
 /* Focus: keyboard on the web, always on TV. Separate rules on purpose (see top). */
 button:focus-visible, .btn:focus-visible, a:focus-visible, [tabindex]:focus-visible { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #fff; }
@@ -521,7 +522,7 @@ html.tv .subnav a:focus { color: #000; background: #fff; box-shadow: 0 0 0 6px #
 .account-card { display: flex; align-items: center; margin-bottom: 16px; }
 .account-card .avatar { width: 52px; height: 52px; font-size: 1.3rem; margin-right: 16px; }
 .inline-form { display: flex; align-items: flex-end; flex-wrap: wrap; }
-.inline-form label { margin-right: 12px; }
+.inline-form label { margin-right: 12px; margin-bottom: 0; }
 .inline-form input { width: 90px; }
 label.check { display: inline-flex; align-items: center; color: var(--text); margin-right: 14px; }
 label.check input { width: auto; margin: 0 8px 0 0; }
@@ -781,6 +782,7 @@ button.ch img, button.ch-row img, .ch-dot { flex: none; width: 34px; height: 34p
 .ch-text b { font-size: 0.9rem; }
 .ch-text .s { font-size: 0.76rem; color: var(--muted); }
 button.ch.maybe { background: transparent; box-shadow: inset 0 0 0 1px var(--line-2); }
+button.ch.maybe:focus-visible { box-shadow: inset 0 0 0 1px var(--line-2), 0 0 0 2px var(--bg), 0 0 0 4px #fff; }
 button.ch.more { padding: 8px 14px; color: var(--muted); }
 .ch-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); grid-gap: 10px; max-width: 1400px; }
 .ch-grid button.ch-row { max-width: none; margin: 0; padding: 10px 12px 10px 10px; }

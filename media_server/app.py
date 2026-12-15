@@ -1,4 +1,4 @@
-"""The Mediawan web server: JSON API plus the static web UI."""
+"""The Media web server: JSON API plus the static web UI."""
 
 import json
 import logging
@@ -30,7 +30,7 @@ from .online import CDN_HEADERS, Online, OnlineError
 from .scanner import Scanner
 from .torrent import LABELS, Timings, TorrentError, Torrents
 
-log = logging.getLogger("mediawan")
+log = logging.getLogger("media_server")
 STATIC = Path(__file__).parent / "static"
 
 
@@ -48,7 +48,7 @@ class Jobs:
         self.metadata_running = False
 
     def start(self):
-        self.thread = threading.Thread(target=self._loop, name="mediawan-jobs", daemon=True)
+        self.thread = threading.Thread(target=self._loop, name="media-jobs", daemon=True)
         self.thread.start()
 
     def trigger(self):
@@ -176,7 +176,7 @@ def create_app(
         state.db.close()
 
     app = FastAPI(
-        title="Mediawan",
+        title="Media",
         version=__version__,
         lifespan=lifespan,
         docs_url="/api/docs",
@@ -268,7 +268,11 @@ def create_app(
 
     @app.get("/api/me")
     def me(request: Request, user=Depends(current_user)):
-        return {**public(user), "preferences": st(request).library.preferences(user["id"])}
+        return {
+            **public(user),
+            "preferences": st(request).library.preferences(user["id"]),
+            "live_tv": config.live_tv,
+        }
 
     @app.post("/api/me/password")
     def change_password(request: Request, body: dict = Body(...), user=Depends(current_user)):
@@ -324,6 +328,9 @@ def create_app(
     @app.get("/api/home")
     def home(request: Request, user=Depends(current_user)):
         s = st(request)
+        # A film streamed earlier that the library now holds continues from the library: its
+        # place is carried over, and it leaves the online rail for the library's own.
+        held = s.library.adopt_streamed(user["id"])
         rails = s.library.home(user["id"])
         if config.online_anime:
             anime = s.online.continue_watching(user["id"])
@@ -332,7 +339,11 @@ def create_app(
                 rails.insert(
                     at, {"id": "online", "name": "Continue Watching · Anime", "items": anime}
                 )
-        watching = s.catalog.continue_watching(user["id"])
+        watching = [
+            c
+            for c in s.catalog.continue_watching(user["id"])
+            if not (c["kind"] == "movie" and c["id"] in held)
+        ]
         if watching:
             at = sum(1 for r in rails if r["id"] in ("continue", "next"))
             rails.insert(
@@ -574,7 +585,7 @@ def create_app(
                     Path(file["path"]).name,
                     prefs["subtitle_language"] or None,
                 ),
-            ),  # fmt: skip
+            ),
             "next": None,
         }
         following = s.library.next_item(item["id"])
@@ -1045,6 +1056,17 @@ def create_app(
 
         found["episodes"] = [{**e, **seen(e["season"], e["episode"])} for e in found["episodes"]]
         found["next"] = catalog.next_up(found, watched)
+        # A film the library holds plays from there, at the place the viewer left the stream.
+        library = st(request).library
+        copy = library.movie_item(imdb_id) if kind == "movie" else None
+        if copy:
+            library.adopt_progress(user["id"], copy["item_id"], watched.get((0, 0)))
+            found["library"] = copy
+            found["next"] = {
+                "season": 0,
+                "episode": 0,
+                "position": library.resume_position(user["id"], copy["item_id"]),
+            }
         found["playable"] = st(request).torrents.enabled
         # Downloads: TV shows (by season) and movies, for administrators (they write to the library).
         found["can_download"] = user["role"] == "admin" and st(request).downloads.can_download(kind)
@@ -1134,6 +1156,7 @@ def create_app(
         if stream.intent != "play":
             stream.intent = "play"
             torrents._play_mode(stream)
+        stream.timings.setdefault("played", time.time())
         title, season, episode = stream.title, stream.season, stream.episode
         info = stream.info
         prefs = s.library.preferences(user["id"])
@@ -1242,7 +1265,7 @@ def create_app(
                     prefs["subtitle_language"] or None,
                 ),
                 online_always=True,
-            ),  # fmt: skip
+            ),
             "preferences": prefs,
             "next": {"season": following[0], "episode": following[1]} if following[1] else None,
         }
@@ -1254,7 +1277,9 @@ def create_app(
             s.sessions.get(str(body["session"]))  # keeps the HLS session alive while paused
         if body.get("stream"):
             try:
-                s.torrents.get(user["id"], str(body["stream"]))  # and the torrent
+                stream = s.torrents.get(user["id"], str(body["stream"]))  # and the torrent
+                # A film watched for a few minutes is saved into the library (downloads.py).
+                s.downloads.keep(user["id"], stream)
             except TorrentError:
                 pass
         return s.catalog.progress(user["id"], body)
@@ -1300,14 +1325,12 @@ def create_app(
         path = s.metadata.artwork(url)
         if not path:
             raise HTTPException(404, "No artwork")
-        head = path.read_bytes()[:12]
-        kind = (
-            "image/png"
-            if head.startswith(b"\x89PNG")
-            else "image/webp"
-            if head[8:12] == b"WEBP"
-            else "image/jpeg"
-        )
+        try:
+            with open(path, "rb") as f:
+                head = f.read(512)
+        except OSError as error:
+            raise HTTPException(404, "No artwork") from error
+        kind = live_api.image_mime(head) or "image/jpeg"
         return FileResponse(
             path, media_type=kind, headers={"Cache-Control": "private, max-age=604800"}
         )

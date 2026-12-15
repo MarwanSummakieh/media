@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import time
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -18,7 +19,7 @@ import httpx
 from .db import Database
 from .parse import normalise
 
-log = logging.getLogger("mediawan.metadata")
+log = logging.getLogger("media_server.metadata")
 
 EDITABLE = (
     "name",
@@ -91,7 +92,7 @@ class Metadata:
         self.online = online
         self.art_dir = Path(art_dir)
         self.client = client or httpx.Client(
-            timeout=10, follow_redirects=True, headers={"User-Agent": "mediawan/3"}
+            timeout=10, follow_redirects=True, headers={"User-Agent": "media-server/3"}
         )
 
     # ---- Cinemeta ------------------------------------------------------------------------
@@ -301,7 +302,7 @@ class Metadata:
         if not response.headers.get("content-type", "").startswith("image/"):
             return None
         self.art_dir.mkdir(parents=True, exist_ok=True)
-        partial = target.with_suffix(".part")
+        partial = target.with_name(f"{target.stem}.{secrets.token_hex(4)}.part")
         partial.write_bytes(response.content)
         partial.replace(target)
         return target

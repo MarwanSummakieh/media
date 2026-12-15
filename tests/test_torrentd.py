@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from mediawan import torrentd as td
+from media_server import torrentd as td
 
 
 def test_head_and_tail_come_first_then_reader_windows_with_deadlines():
@@ -227,3 +227,33 @@ def test_a_resume_hint_is_fetched_after_head_and_tail_until_a_reader_arrives():
     priorities, urgent = td.plan_pieces(100, [span])
     assert urgent == [0, 1, 2, 3, 99, 60, 61, 62, 63]
     assert set(priorities[64:99]) == {0}
+
+
+def test_a_stream_cannot_take_a_file_out_of_download_mode_but_the_download_can_hand_it_back(local_swarm):
+    s = local_swarm
+    info_hash, port, engine = str(s["info"].info_hash()), s["port"], s["engine"]
+    _post(port, "/v1/torrents", {"hash": info_hash, "trackers": []})
+    torrent = engine.torrents[info_hash]
+    torrent.handle.connect_peer(("127.0.0.1", s["seeder"].listen_port()))
+    deadline = time.time() + 30
+    while not torrent.handle.status().has_metadata and time.time() < deadline:
+        time.sleep(0.1)
+    status, chosen = _post(port, f"/v1/torrents/{info_hash}/files", {"index": None, "name": "Film.2026.1080p.WEB-DL.mkv"})
+    assert status == 200, chosen
+    mode = f"/v1/torrents/{info_hash}/files/{chosen['index']}/mode"
+    sel = torrent.selected[chosen["index"]]
+    assert _post(port, mode, {"mode": "download"})[0] == 200
+    # A viewer presses play on the film being downloaded: it stays a download, so their stream
+    # ending does not take the download with it.
+    assert _post(port, mode, {"mode": "play"})[0] == 200 and sel.mode == "download"
+    assert _delete(port, f"/v1/torrents/{info_hash}") == (200, {"ok": True, "kept": True})
+    # A download does not use up the room streams have: something else can start beside it.
+    engine.settings.cache_bytes, engine.settings.min_free_bytes = sel.size, 0
+    engine._ensure_space(torrent, sel.size)
+    # The download is done while somebody still watches: the file goes back to their stream.
+    assert _post(port, mode, {"mode": "play", "handback": True})[0] == 200 and sel.mode == "play"
+    assert _get(port, chosen["url"], {"Range": "bytes=0-99"})[2] == s["payload"][:100]
+    with pytest.raises(td.Refused):  # and counts as a stream again
+        engine._ensure_space(torrent, sel.size)
+    assert _delete(port, f"/v1/torrents/{info_hash}") == (200, {"ok": True, "kept": False})
+    assert info_hash not in engine.torrents

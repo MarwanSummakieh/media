@@ -7,10 +7,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from mediawan import translate
-from mediawan.app import create_app
-from mediawan.config import Config
-from mediawan.translate import Cue, Translator, parse_vtt, units, with_languages, write_vtt
+from media_server import translate
+from media_server.app import create_app
+from media_server.config import Config
+from media_server.translate import Cue, Translator, parse_vtt, units, with_languages, write_vtt
 
 from .conftest import needs_ffmpeg, place
 from .test_online import ADMIN, Upstream

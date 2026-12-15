@@ -37,7 +37,7 @@ from . import release_rules as rr
 from .db import Database
 from .online import OnlineError
 
-log = logging.getLogger("mediawan.torrent")
+log = logging.getLogger("media_server.torrent")
 
 QUALITIES = rr.STREAM_RESOLUTIONS  # 480, 720, 1080, 2160
 LABELS = {480: "SD", 720: "720p", 1080: "1080p", 2160: "4K"}
@@ -130,8 +130,10 @@ class Sidecar:
     def select(self, info_hash: str, index, name: str, mode: str) -> dict:
         return self._call("POST", f"/v1/torrents/{info_hash}/files", {"index": index, "name": name, "mode": mode})
 
-    def mode(self, info_hash: str, index: int, mode: str) -> dict:
-        return self._call("POST", f"/v1/torrents/{info_hash}/files/{index}/mode", {"mode": mode})
+    def mode(self, info_hash: str, index: int, mode: str, handback: bool = False) -> dict:
+        """handback: a download giving its file back to a stream (see torrentd's set_mode)."""
+        body = {"mode": mode, "handback": True} if handback else {"mode": mode}
+        return self._call("POST", f"/v1/torrents/{info_hash}/files/{index}/mode", body)
 
     def hint(self, info_hash: str, index: int, position: int) -> dict:
         return self._call("POST", f"/v1/torrents/{info_hash}/files/{index}/hint", {"position": position})
@@ -203,6 +205,7 @@ class Stream:
     filter: dict = field(default_factory=dict)
     wanted: list = field(default_factory=list)
     subtitles: bool | None = None
+    kept: bool = False  # downloads.py has been asked to save this film into the library
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
@@ -211,6 +214,13 @@ class Stream:
 
     def live(self) -> bool:
         return not self.closed and not self.error
+
+
+def probe_problem(error: Exception) -> str:
+    """Why FFprobe could not read a torrent file, short enough to show in full."""
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"no video data arrived within {round(error.timeout)} s (the swarm is too slow)"
+    return media.no_logins(str(error))[:200]
 
 
 def summary(entry: dict | None, quality: int | None = None) -> dict | None:
@@ -292,7 +302,7 @@ class Torrents:
         self.torrentio = torrentio.rstrip("/")
         self.dev_sintel = dev_sintel.strip()
         self.client = client or httpx.Client(timeout=12, follow_redirects=True,
-                                             headers={"User-Agent": "Mozilla/5.0 Mediawan"})  # fmt: skip
+                                             headers={"User-Agent": "Mozilla/5.0 Media"})  # fmt: skip
         self.timings = timings or Timings()
         self.probe = probe or (lambda url: media.probe(ffprobe, url))
         self.listings: dict[tuple, dict] = {}
@@ -305,7 +315,7 @@ class Torrents:
         if self.dev_sintel:
             log.warning("DEVELOPMENT: the releases of %s are replaced by Sintel (TORRENT_DEV_SINTEL)", self.dev_sintel)
         if background and self.enabled:
-            threading.Thread(target=self._loop, name="mediawan-torrent", daemon=True).start()
+            threading.Thread(target=self._loop, name="media-torrent", daemon=True).start()
 
     @property
     def enabled(self) -> bool:
@@ -658,13 +668,14 @@ class Torrents:
         )
 
     def open(self, user_id: int, title: dict, season: int, episode: int, quality: int | None, player: str,
-             intent: str = "prepare", pinned: str | None = None) -> Stream:  # fmt: skip
+             intent: str = "prepare", pinned: str | None = None, exclude: set[str] | None = None) -> Stream:  # fmt: skip
+        """exclude: info hashes never to try (a library download leaving a stalled release)."""
         if not self.enabled:
             raise TorrentError("Torrent streaming is off (TORRENT_URL is not set)", 409, "off")
         found = self.choices(title, season, episode, user_id=user_id)
         q = quality if quality in QUALITIES else found["default"]
         option = found["qualities"][q]
-        ranked = option["ranked"]
+        ranked = [e for e in option["ranked"] if e["release"]["hash"] not in (exclude or ())]
         if pinned:
             ranked = [e for e in ranked if e["release"]["hash"] == pinned] + [
                 e for e in ranked if e["release"]["hash"] != pinned
@@ -734,8 +745,17 @@ class Torrents:
                 attempt.state = "abandoned"
         self._release_unused(stream)
 
+    def _untried(self, stream: Stream, bare: list[dict]) -> list[dict]:
+        """The next releases to try: not failed, not rejected for this title, not already read."""
+        known = self.rejected(stream.title["id"])
+        failed = {a.hash for a in stream.attempts if a.state == "failed"}
+        return [
+            e for e in stream.ranked
+            if e["release"]["hash"] not in failed | set(known) and not any(e is b for b in bare)
+        ][:4]  # fmt: skip
+
     def _run(self, stream: Stream):
-        wrong = None
+        wrong = skipped = None
         # Files read and found to lack the viewer's subtitles, best first; once the search is
         # over the first of them to answer is accepted without the check. A release the viewer
         # picked by hand is never swapped for subtitles.
@@ -748,14 +768,27 @@ class Torrents:
             stream.timings["probing"] = time.time()
             url = self.sidecar.file_url(stream.file["url"])
             try:
-                info = self.probe(url)
+                info, unreadable = self.probe(url), None
             except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
-                raise TorrentError(f"FFprobe could not read the video: {media.no_logins(str(error))[:200]}",
-                                   502, "probe") from None  # fmt: skip
+                info, unreadable = {}, f"FFprobe could not read the video: {probe_problem(error)}"
             if stream.closed:
                 return
-            if not info.get("video"):
-                raise TorrentError("The file has no video stream", 422, "probe")
+            if not unreadable and not info.get("video"):
+                unreadable = "The file has no video stream"
+            if unreadable:
+                # A swarm too slow to answer, or a broken file: try the next release.
+                bad = stream.chosen
+                skipped = skipped or {"entry": bad.entry, "reason": f"The first choice could not be read. {unreadable}"}
+                bad.state, bad.reason = "failed", unreadable
+                bare[:] = [b for b in bare if b is not bad.entry]
+                stream.chosen, stream.file, stream.fallback = None, None, None
+                self._release_unused(stream)
+                stream.candidates = self._untried(stream, bare)
+                if not stream.candidates and bare:  # only files without subtitles are left
+                    stream.candidates, settled = list(bare), True
+                if not stream.candidates:
+                    raise TorrentError(unreadable, 502, "probe")
+                continue
             mismatch = (
                 rr.wrong_film(info.get("duration") or 0, rr.runtime_seconds(stream.title.get("runtime")))
                 if stream.kind == "movie" else None
@@ -786,15 +819,12 @@ class Torrents:
             bad = stream.chosen
             self.reject(stream.title["id"], bad.hash, mismatch)
             wrong = wrong or {"entry": bad.entry, "reason": mismatch}
+            skipped = skipped or {"entry": bad.entry,
+                                  "reason": f"The first choice was a different film with the same name. {mismatch}"}  # fmt: skip
             bad.state, bad.reason = "failed", f"A different film with the same name. {mismatch}"
             stream.chosen, stream.file, stream.fallback = None, None, None
             self._release_unused(stream)
-            known = self.rejected(stream.title["id"])
-            failed = {a.hash for a in stream.attempts if a.state == "failed"}
-            stream.candidates = [
-                e for e in stream.ranked
-                if e["release"]["hash"] not in failed | set(known) and not any(e is b for b in bare)
-            ][:4]  # fmt: skip
+            stream.candidates = self._untried(stream, bare)
             if not stream.candidates and bare:  # only files without subtitles are left
                 stream.candidates, settled = list(bare), True
             if not stream.candidates:
@@ -804,10 +834,10 @@ class Torrents:
                     404,
                     "wrong-film",
                 )
-        if wrong and stream.chosen:
-            stream.fallback = {"from": summary(wrong["entry"], stream.quality),
+        if skipped and stream.chosen:
+            stream.fallback = {"from": summary(skipped["entry"], stream.quality),
                                "to": summary(stream.chosen.entry, stream.quality),
-                               "reason": f"The first choice was a different film with the same name. {wrong['reason']}"}  # fmt: skip
+                               "reason": skipped["reason"]}  # fmt: skip
         elif bare and stream.subtitles and stream.chosen:
             stream.fallback = {"from": summary(bare[0], stream.quality),
                                "to": summary(stream.chosen.entry, stream.quality),
@@ -968,6 +998,22 @@ class Torrents:
             if attempt.added and attempt.hash not in used:
                 attempt.added = False
                 threading.Thread(target=self.sidecar.remove, args=(attempt.hash,), daemon=True).start()
+
+    def let_go(self, info_hash: str, index: int):
+        """A library download is done with a file. A stream still on that file keeps it (the
+        engine would otherwise end the stream with it); with nobody watching, the engine drops it."""
+        watching = [
+            s for s in list(self.streams.values())
+            if s.live() and s.chosen and s.file and s.chosen.hash == info_hash and s.file["index"] == index
+        ]  # fmt: skip
+        if watching:
+            mode = "play" if any(s.intent == "play" for s in watching) else "prepare"
+            try:
+                self.sidecar.mode(info_hash, index, mode, handback=True)
+                return
+            except TorrentError as error:
+                log.warning("Could not hand %s back to its stream: %s", info_hash[:8], error)
+        self.sidecar.unselect(info_hash, index)
 
     def close(self, stream: Stream, reason: str = "Stopped"):
         with self.lock:

@@ -1,6 +1,6 @@
 """The torrent release rules, ported with v2's own test cases (test/release-score.test.mjs)."""
 
-from mediawan import release_rules as rr
+from media_server import release_rules as rr
 
 GiB = rr.GiB
 MiB = rr.MiB

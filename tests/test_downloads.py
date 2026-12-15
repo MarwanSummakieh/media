@@ -1,15 +1,17 @@
 """Library downloads of TV seasons and movies (downloads.py) against the fake torrent engine."""
 
+import time
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from mediawan.app import create_app
-from mediawan.config import Config
-from mediawan.downloads import DownloadError, Downloads, safe_name
-from mediawan.parse import parse_path
+from media_server.app import create_app
+from media_server.config import Config
+from media_server.downloads import DownloadError, Downloads, safe_name
+from media_server.parse import parse_path
 
-from .test_torrent import FILM, SHOW, FakeSidecar, GiB, MiB, make, release
+from .test_torrent import FILM, SHOW, FakeSidecar, GiB, MiB, make, release, wait_done
 
 SIZE = 4096
 
@@ -19,12 +21,15 @@ class SavingSidecar(FakeSidecar):
 
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
-        self.unselected, self.downloading = [], set()
+        self.unselected, self.downloading, self.handed_back = [], set(), []
 
-    def mode(self, info_hash, index, mode):
+    def mode(self, info_hash, index, mode, handback=False):
         super().mode(info_hash, index, mode)
         if mode == "download":
             self.downloading.add(info_hash)
+        elif handback:  # like torrentd: only the download takes a file out of download mode
+            self.downloading.discard(info_hash)
+            self.handed_back.append((info_hash, mode))
 
     def status(self, info_hash):
         status = super().status(info_hash)
@@ -58,13 +63,28 @@ def movie_releases(title, season, episode):
     ]  # fmt: skip
 
 
-def setup(tmp_path, listing=pack, title=SHOW, root="TV", movie_root="Movies"):
+class StallingSidecar(SavingSidecar):
+    """Swarms in `stuck` never send a byte once their file is being downloaded."""
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.stuck = set()
+
+    def status(self, info_hash):
+        status = super().status(info_hash)
+        if info_hash in self.stuck:
+            for sel in status["selected"]:
+                sel.update(downloaded=0, complete=False)
+        return status
+
+
+def setup(tmp_path, listing=pack, title=SHOW, root="TV", movie_root="Movies", engine=SavingSidecar, **options):
     swarms = {
         h * 40: {"metadata": 0.02, "size": SIZE}
         for h in ("p", "d", "f", "m")
     }
     torrents, sidecar, db = make(tmp_path, listing, swarms)
-    saving = SavingSidecar(sidecar.swarms)
+    saving = engine(sidecar.swarms)
     torrents.sidecar = saving
     db.run("INSERT INTO users(id, email, name, pw_hash, role) VALUES(1, 'a@test', 'A', 'x', 'admin')")
     copies = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"v" * SIZE)))
@@ -77,6 +97,7 @@ def setup(tmp_path, listing=pack, title=SHOW, root="TV", movie_root="Movies"):
         client=copies,
         background=False,
         movie_root=tmp_path / movie_root if movie_root else None,
+        **options,
     )
     return downloads, saving, db
 
@@ -280,3 +301,153 @@ def test_movie_download_api_routes(tmp_path):
         # Non-movie kind is rejected.
         bad = client.post("/api/downloads/movie", json={"kind": "show", "id": FILM["id"]})
         assert bad.status_code == 400
+
+
+def test_a_stalled_release_is_left_for_another_one(tmp_path):
+    def two(title, season, episode):
+        name = f"{title['name']}.S{season:02d}E{episode:02d}"
+        return [release("p", f"{name}.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb", seeders=90, size=3 * 1024 * MiB),
+                release("d", f"{name}.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX", seeders=40, size=3 * 1024 * MiB)]  # fmt: skip
+
+    downloads, sidecar, db = setup(tmp_path, two, engine=StallingSidecar, stall=0.2)
+    sidecar.stuck = {"p" * 40}
+    downloads.request_season(1, {**SHOW, "episodes": SHOW["episodes"][:1]}, 1)
+    run_all(downloads, db)
+    [job] = downloads.list()
+    assert job["state"] == "done", job["error"]
+    assert job["release"]["hash"] == "d" * 40
+    assert ("p" * 40, 0) in sidecar.unselected  # the stalled file was let go
+    assert (tmp_path / "TV" / "Show (2018)" / "Season 01" / "Show - S01E01.mkv").exists()
+
+
+def test_a_movie_whose_4k_release_stalls_downloads_in_1080p(tmp_path):
+    downloads, sidecar, db = setup(tmp_path, movie_releases, FILM, engine=StallingSidecar, stall=0.2)
+    sidecar.stuck = {"f" * 40}
+    downloads.request_movie(1, FILM)
+    run_all(downloads, db)
+    [job] = downloads.list()
+    assert job["state"] == "done", job["error"]
+    assert (job["quality"], job["release"]["hash"]) == (1080, "m" * 40)
+
+
+def test_when_every_release_stalls_the_job_fails_plainly(tmp_path):
+    downloads, sidecar, db = setup(tmp_path, movie_releases, FILM, engine=StallingSidecar, stall=0.2)
+    sidecar.stuck = {"f" * 40, "m" * 40}
+    downloads.request_movie(1, FILM)
+    run_all(downloads, db)
+    [job] = downloads.list()
+    assert job["state"] == "failed"
+    assert job["error"] == "No progress for 0 minutes: the swarm has stalled, and no other release is listed"
+
+
+def test_a_film_streamed_for_a_while_is_kept_from_the_release_being_watched(tmp_path):
+    downloads, sidecar, db = setup(tmp_path, movie_releases, FILM, keep_after=60)
+    torrents = downloads.torrents
+    stream = torrents.open(1, FILM, 0, 0, 1080, "web", "play")
+    assert wait_done(torrents, stream)["state"] == "ready"
+    stream.timings["played"] = time.time()  # what /api/torrent/play notes
+    # Trying a film out leaves nothing behind.
+    assert not downloads.keep(1, stream) and downloads.list() == []
+    stream.timings["played"] -= 61
+    assert downloads.keep(1, stream)
+    assert not downloads.keep(1, stream)  # asked on every progress report: one job per stream
+    # It goes before what was queued earlier: its data is in the engine now.
+    db.run("INSERT INTO downloads(user_id, kind, imdb_id, show_name, season, episode, quality, state, created, "
+           "updated) VALUES(1, 'movie', 'tt0000077', 'Earlier', 0, 0, 1080, 'queued', 1, 1)")  # fmt: skip
+    job = downloads.next_job()
+    assert job["imdb_id"] == FILM["id"]
+    downloads.run_one(job)
+    job = next(j for j in downloads.list() if j["imdb_id"] == FILM["id"])
+    assert job["state"] == "done", job["error"]
+    # The release on screen at the quality on screen, not the default one (4K).
+    assert (job["quality"], job["release"]["hash"]) == (1080, "m" * 40)
+    assert (tmp_path / "Movies" / "Film (2026)" / "Film (2026).mkv").read_bytes() == b"v" * SIZE
+    # The viewer is still watching: the file goes back to their stream instead of being dropped.
+    assert sidecar.handed_back == [("m" * 40, "play")] and sidecar.unselected == []
+    assert "m" * 40 not in sidecar.removed and stream.live()
+    assert downloads.next_job()["imdb_id"] == "tt0000077"
+
+
+def test_a_film_already_in_the_library_or_cancelled_is_not_kept(tmp_path):
+    downloads, _, db = setup(tmp_path, movie_releases, FILM, keep_after=0)
+    torrents = downloads.torrents
+
+    def watched(player):
+        stream = torrents.open(1, FILM, 0, 0, 1080, player, "play")
+        wait_done(torrents, stream)
+        stream.timings["played"] = time.time() - 1
+        return stream
+
+    assert downloads.keep(1, watched("tv"))
+    [job] = downloads.list()
+    downloads.cancel(job["id"])  # the administrator does not want it
+    assert not downloads.keep(1, watched("phone"))
+    assert db.one("SELECT state FROM downloads WHERE id=?", job["id"])["state"] == "cancelled"
+    downloads.cancel(job["id"])  # removed from the list
+    tid = db.run("INSERT INTO titles(kind, key, name, year, imdb_id, added_at) "
+                 "VALUES('movie','movie:film:2026','Film',2026,'tt0000001',1)")  # fmt: skip
+    iid = db.run("INSERT INTO items(title_id, season, episode) VALUES(?,0,0)", tid)
+    db.run("INSERT INTO files(item_id, path, root, size, mtime, added_at) VALUES(?,'/m/film.mkv','/m',1,1,1)", iid)
+    assert not downloads.keep(1, watched("laptop")) and downloads.list() == []
+    # Episodes are not kept: seasons are downloaded by the season.
+    episode = torrents.open(1, SHOW, 1, 1, 1080, "tv", "play")
+    wait_done(torrents, episode)
+    episode.timings["played"] = time.time() - 1
+    assert not downloads.keep(1, episode)
+
+
+def test_a_film_in_the_library_plays_from_there_where_the_stream_was_left(tmp_path):
+    torrents, _, _ = make(tmp_path / "t", movie_releases, {"m" * 40: {"metadata": 0}})
+    meta = {"id": FILM["id"], "type": "movie", "name": FILM["name"], "releaseInfo": "2026", "runtime": "120 min"}
+    cinemeta = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"meta": meta})))
+    cfg = Config(database=tmp_path / "app.sqlite", runtime=tmp_path / "rt", admin_email="admin@test",
+                 admin_password="long-password-1", movie_download_dir=tmp_path / "Movies", online_anime=False,
+                 metadata_online=False)  # fmt: skip
+    app = create_app(cfg, http_client=cinemeta, torrents=torrents, background=False)
+    with TestClient(app) as client:
+        db = torrents.db = app.state.db
+        assert client.post("/api/login", json={"email": "admin@test", "password": "long-password-1"}).status_code == 200
+        page = f"/api/watch/title/movie/{FILM['id']}"
+        rails = lambda: {r["id"]: r["items"] for r in client.get("/api/home").json()["rails"]}
+        # Streamed up to the 40th minute: by then the film is queued for the library.
+        started = client.post("/api/torrent/prepare", json={"kind": "movie", "id": FILM["id"], "quality": 1080,
+                                                            "intent": "play"}).json()  # fmt: skip
+        stream = torrents.streams[started["id"]]
+        wait_done(torrents, stream)
+        report = {"kind": "movie", "id": FILM["id"], "name": "Film", "quality": 1080, "stream": stream.id,
+                  "position": 20, "duration": 7200}  # fmt: skip
+        stream.timings["played"] = time.time()  # what /api/torrent/play notes
+        client.post("/api/torrent/progress", json=report)
+        assert client.get("/api/downloads").json()["jobs"] == []
+        stream.timings["played"] -= 2400
+        client.post("/api/torrent/progress", json={**report, "position": 2400})
+        [job] = client.get("/api/downloads").json()["jobs"]
+        assert (job["state"], job["imdb_id"], job["quality"]) == ("queued", FILM["id"], 1080)
+        assert app.state.downloads.prefer == {job["id"]: "m" * 40}
+        title = client.get(page).json()
+        assert "library" not in title and title["next"]["position"] == 2400
+        assert [c["id"] for c in rails()["watch"]] == [FILM["id"]]
+        # The copy lands in the library. Its title is not matched yet, and the library sees the
+        # folder at another path than the download wrote to: it is known by its file name.
+        tid = db.run("INSERT INTO titles(kind, key, name, year, added_at) VALUES('movie','movie:film:2026','Film',2026,1)")
+        iid = db.run("INSERT INTO items(title_id, season, episode) VALUES(?,0,0)", tid)
+        db.run("INSERT INTO files(item_id, path, root, size, mtime, added_at) "
+               "VALUES(?,'/media/Movies/Film (2026)/Film (2026).mkv','/media/Movies',1,1,1)", iid)  # fmt: skip
+        db.run("UPDATE downloads SET state='done', path='/downloads-movies/Film (2026)/Film (2026).mkv' WHERE id=?",
+               job["id"])  # fmt: skip
+        title = client.get(page).json()
+        assert title["library"] == {"title_id": tid, "item_id": iid}
+        assert title["next"] == {"season": 0, "episode": 0, "position": 2400}
+        # It continues in the library's rail, once.
+        home = rails()
+        assert "watch" not in home
+        assert [(c["item_id"], c["position"]) for c in home["continue"]] == [(iid, 2400)]
+        # Played on from the library: the place the stream was left does not come back.
+        client.post("/api/progress", json={"item_id": iid, "position": 3000, "duration": 7200})
+        assert client.get(page).json()["next"]["position"] == 3000
+        assert [(c["item_id"], c["position"]) for c in rails()["continue"]] == [(iid, 3000)]
+        # Matched by IMDb id, as a film the scanner found on its own is.
+        db.run("DELETE FROM downloads")
+        assert "library" not in client.get(page).json()
+        db.run("UPDATE titles SET imdb_id=? WHERE id=?", FILM["id"], tid)
+        assert client.get(page).json()["library"] == {"title_id": tid, "item_id": iid}

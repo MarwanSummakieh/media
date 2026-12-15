@@ -1,15 +1,16 @@
 """Torrent streaming in the web app (torrent.py and its routes), against a fake sidecar."""
 
+import subprocess
 import threading
 import time
 
 import pytest
 from fastapi.testclient import TestClient
 
-from mediawan.app import create_app
-from mediawan.config import Config
-from mediawan.db import Database
-from mediawan.torrent import Timings, TorrentError, Torrents, episode_mismatch
+from media_server.app import create_app
+from media_server.config import Config
+from media_server.db import Database
+from media_server.torrent import Timings, TorrentError, Torrents, episode_mismatch
 
 from .conftest import needs_ffmpeg
 
@@ -50,7 +51,7 @@ class FakeSidecar:
         path = swarm.get("path", name or "video.mkv")
         return {"index": 0, "path": path, "size": swarm.get("size", GiB), "url": f"/file/{info_hash}/{path}"}
 
-    def mode(self, info_hash, index, mode):
+    def mode(self, info_hash, index, mode, handback=False):
         self.modes.append((info_hash, mode))
 
     def hint(self, info_hash, index, position):
@@ -189,6 +190,41 @@ def test_a_film_file_whose_length_is_wrong_is_rejected_for_good_and_the_next_rel
     assert torrents.options(1, FILM, 0, 0)["qualities"][0]["release"]["hash"] == real["hash"]
 
 
+def test_a_file_ffprobe_cannot_read_in_time_is_left_for_the_next_release(tmp_path):
+    slow = release("a", "Film.2026.1080p.AMZN.WEB-DL.DDP5.1.H.264-GRP", seeders=400)
+    good = release("b", "Film.2026.1080p.NF.WEB-DL.DDP5.1.H.264-OTH", seeders=40)
+    torrents, _, _ = make(tmp_path, lambda *a: [slow, good], {slow["hash"]: {"metadata": 0}, good["hash"]: {"metadata": 0}})
+    reads = torrents.probe
+
+    def probe(url):
+        if slow["hash"] in url:
+            raise subprocess.TimeoutExpired(["ffprobe", url], 120)
+        return reads(url)
+
+    torrents.probe = probe
+    status = wait_done(torrents, torrents.open(1, FILM, 0, 0, 1080, "web"))
+    assert status["state"] == "ready" and status["release"]["hash"] == good["hash"]
+    assert status["fallback"]["from"]["hash"] == slow["hash"]
+    assert "no video data arrived within 120 s" in status["fallback"]["reason"]
+    # Only skipped for this stream: a slow swarm is not a wrong film.
+    assert torrents.rejected(FILM["id"]) == {}
+
+
+def test_when_no_file_can_be_read_the_stream_fails_with_the_whole_reason(tmp_path):
+    a = release("a", "Film.2026.1080p.AMZN.WEB-DL.DDP5.1.H.264-GRP")
+    torrents, _, _ = make(tmp_path, lambda *x: [a], {a["hash"]: {"metadata": 0}})
+
+    def probe(url):
+        raise subprocess.TimeoutExpired(["ffprobe", "http://vpn:8792/file/" + "x" * 300], 120)
+
+    torrents.probe = probe
+    status = wait_done(torrents, torrents.open(1, FILM, 0, 0, 1080, "web"))
+    assert status["state"] == "failed" and status["error"]["reason"] == "probe"
+    assert status["error"]["message"] == (
+        "FFprobe could not read the video: no video data arrived within 120 s (the swarm is too slow)"
+    )
+
+
 def test_when_every_release_is_a_different_film_the_stream_fails_plainly(tmp_path):
     a = release("a", "Film.2026.1080p.AMZN.WEB-DL.DDP5.1.H.264-GRP")
     torrents, _, _ = make(tmp_path, lambda *x: [a], {a["hash"]: {"metadata": 0}}, durations={a["hash"]: 1500.0})
@@ -279,7 +315,7 @@ def server(tmp_path, clips):
     def factory():
         torrents, sidecar, _ = make(tmp_path, lambda *x: [a], {a["hash"]: {"metadata": 0}},
                                     file_url=lambda path: str(clips["mkv"]))  # fmt: skip
-        torrents.probe = lambda url: __import__("mediawan.media", fromlist=["probe"]).probe("ffprobe", url)
+        torrents.probe = lambda url: __import__("media_server.media", fromlist=["probe"]).probe("ffprobe", url)
         db_holder["sidecar"] = sidecar
         return torrents
 
@@ -338,8 +374,8 @@ def test_play_before_ready_says_so(server):
 
 @needs_ffmpeg
 def test_an_embedded_subtitle_track_is_read_in_the_background_with_progress(tmp_path, clips):
-    from mediawan import media
-    from mediawan.torrent import SubtitleJobs
+    from media_server import media
+    from media_server.torrent import SubtitleJobs
 
     info = media.probe("ffprobe", clips["mkv"])
     index = next(s["index"] for s in info["subtitles"] if s["text"])
@@ -364,7 +400,7 @@ def test_a_prepared_stream_also_fetches_the_viewers_resume_point(tmp_path):
 def test_history_from_before_torrents_were_the_only_source_is_kept(tmp_path):
     import sqlite3
 
-    from mediawan.db import MIGRATIONS, Database
+    from media_server.db import MIGRATIONS, Database
 
     path = tmp_path / "old.sqlite"
     old = sqlite3.connect(path)

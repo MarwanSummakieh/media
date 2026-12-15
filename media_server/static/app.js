@@ -1,4 +1,4 @@
-/* Mediawan v3 web UI. Plain ES2017 so Tizen's Chromium 69 runs it without a build step:
+/* Media v3 web UI. Plain ES2017 so Tizen's Chromium 69 runs it without a build step:
    no optional chaining, no ??, no class fields, no object spread. */
 (function () {
   "use strict";
@@ -8,10 +8,19 @@
   var $$ = function (sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); };
   var main = $("#main");
   var ME = null;
+  // Saved settings. Keys made before the rename ("mediawan.*") are read once and copied over.
+  function stored(key) {
+    var value = localStorage.getItem("media." + key);
+    if (value === null) {
+      value = localStorage.getItem("mediawan." + key);
+      if (value !== null) localStorage.setItem("media." + key, value);
+    }
+    return value;
+  }
   var CLIENT = (function () {
     try {
-      var id = localStorage.getItem("mediawan.client");
-      if (!id) { id = Math.random().toString(36).slice(2, 12); localStorage.setItem("mediawan.client", id); }
+      var id = stored("client");
+      if (!id) { id = Math.random().toString(36).slice(2, 12); localStorage.setItem("media.client", id); }
       return id;
     } catch (e) { return "web"; }
   })();
@@ -152,6 +161,7 @@
     var track = el.closest(".row-track");
     if (track) slideRow(track, el);
     if (el.closest(".home") && TV) { slideHome(el); if (homeFocus) homeFocus(el); return; }
+    if (el.closest("#menu") && el.scrollIntoView) el.scrollIntoView({ block: "nearest" });
     if (!el.closest("#player") && !el.closest("#rail") && !el.closest("#menu") && !el.closest("#topbar")) keepInView(el);
   }
   // Horizontal shelves. TV: move the track with a transform (smooth on TV GPUs) so the focused
@@ -183,7 +193,7 @@
     if (el && el !== document.body && main.contains(el)) focusEl(el);
   });
   function keepInView(el) {
-    var target = el.closest(".row-section") || el.closest(".ep-row") || el;
+    var target = el.closest(".row-section") || el.closest(".ep-row") || el.closest(".event") || el;
     var r = el.getBoundingClientRect(), tr = target.getBoundingClientRect();
     var top = TV ? 40 : 90;
     if (r.top < top || r.bottom > innerHeight - 40) {
@@ -268,7 +278,9 @@
   var focusMemory = {};
   function focusKey(el) {
     return el.getAttribute("href") || el.id || el.getAttribute("data-item") || el.getAttribute("data-ep") ||
-      el.getAttribute("data-season") || el.getAttribute("data-seen") || (el.textContent || "").trim().slice(0, 40);
+      el.getAttribute("data-season") || el.getAttribute("data-seen") ||
+      el.getAttribute("data-ch") || el.getAttribute("data-day") || el.getAttribute("data-sport") ||
+      (el.textContent || "").trim().slice(0, 40);
   }
   function rememberFocus() {
     var el = document.activeElement;
@@ -776,7 +788,7 @@
     if (!data.rails.length) {
       document.body.classList.remove("over-art");
       var admin = ME.role === "admin";
-      return paint(view, stateHtml("film", "Welcome to Mediawan", admin
+      return paint(view, stateHtml("film", "Welcome to Media", admin
         ? "Your library is empty. Add folders with LIBRARY_ROOTS, then run a scan from Admin. You can also find anime and films online from Search."
         : "Your library is empty. Ask your administrator to add some media, or find anime and films online from Search.",
         (admin ? '<a class="btn primary" href="#/admin/library" data-autofocus>' + icon("refresh") + "Scan the library</a>" : "") +
@@ -1402,7 +1414,9 @@
     // Play uses the quality last played for this title (it changes after the player closes).
     if (state.played !== t.quality && t.quality) state.quality = t.quality;
     state.played = t.quality;
-    var playable = !!t.playable && (!show || t.episodes.length);
+    // A film the library holds plays from there: no torrent is prepared for it.
+    var held = !show && t.library;
+    var playable = !!held || !!t.playable && (!show || t.episodes.length);
     var resume = next.position > 5;
     var playLabel = (resume ? "Resume" : "Play") + (show ? " " + watchLabel({ kind: "show", season: next.season, episode: next.episode }) : "");
     var meta = [show && t.release_info ? esc(t.release_info) : t.year ? esc(t.year) : "", t.runtime ? esc(t.runtime) : "",
@@ -1410,9 +1424,10 @@
       show && seasons.length ? plural(seasons.length, "season") : "",
       show && t.status ? esc(t.status) : ""].filter(Boolean);
     var actions = !playable ? "" : '<button class="primary" id="play" data-autofocus>' + icon("play") + esc(playLabel) + "</button>" +
-      '<button class="dd" id="source" aria-haspopup="menu">' + sourceLabel(state, null) + icon("down") + "</button>" +
-      (resume ? iconButton("restart", "restart", "Play from the start") : "") + '<button id="versions">' + icon("sliders") + "Versions</button>" +
-      (!show && t.can_download ? '<button id="dl-movie">' + icon("download") + "Download</button>" : "");
+      (held ? "" : '<button class="dd" id="source" aria-haspopup="menu">' + sourceLabel(state, null) + icon("down") + "</button>") +
+      (resume ? iconButton("restart", "restart", "Play from the start") : "") +
+      (t.playable ? '<button id="versions">' + icon("sliders") + "Versions</button>" : "") +
+      (!show && !held && t.can_download ? '<button id="dl-movie">' + icon("download") + "Download</button>" : "");
     var body = '<div id="versions-box"></div>';
     if (show && t.episodes.length) {
       body += '<div class="section-h"><h2>Episodes</h2></div><div class="season-bar"><div class="tabs" id="seasons" data-row>' + seasons.map(function (s) {
@@ -1425,6 +1440,7 @@
       .concat(director.map(function (n) { return { name: n, role: "Director" }; }))
       .concat(writer.filter(function (n) { return director.indexOf(n) < 0; }).map(function (n) { return { name: n, role: "Writer" }; })));
     var note = show && !t.episodes.length ? "Not out yet."
+      : held ? "Plays from your library." + (t.playable ? " Versions lists the releases that can be streamed instead." : "")
       : t.playable ? "Streams over BitTorrent through the VPN while it downloads."
       : "Playing this needs the torrent engine (TORRENT_URL).";
     if (!paint(view, detailHtml({ name: t.name, poster: t.poster, background: t.background || t.poster, meta: meta,
@@ -1436,6 +1452,10 @@
     bindDetail();
 
     function play(season, episode, extra) {
+      if (held && !(extra && extra.release)) { // the library's copy, unless a release was picked by hand
+        Player.open({ item_id: held.item_id, title_id: held.title_id, start: extra && extra.start });
+        return;
+      }
       if (!t.playable) return;
       var u = { kind: t.kind, id: t.id, season: season, episode: episode, quality: state.quality || 0 };
       if (extra && extra.release) u.release = extra.release;
@@ -1474,7 +1494,8 @@
         drawSource(null);
       });
     }
-    if (playable) loadOptions();
+    if (held) { warmStop(); $("#source-line").innerHTML = '<i class="sl-dot ok"></i><span>In your library</span>'; }
+    else if (playable) loadOptions();
     if ($("#source")) $("#source").onclick = function () {
       var anchor = this;
       sourceMenu(anchor, state, options, function (quality) {
@@ -1537,12 +1558,12 @@
       var label = QUALITY_NAMES[state.quality] || "";
       api("/api/torrent/releases/" + path + "?season=" + next.season + "&episode=" + next.episode + "&quality=" + (state.quality || 0)).then(function (data) {
         if (!box.isConnected) return;
-        box.innerHTML = '<div class="box"><h3 style="margin-top:0">Versions · ' + esc(label) + " torrents</h3>" + (data.releases.length
+        box.innerHTML = '<div class="box"><h3 style="margin-top:0">Versions · ' + esc(label ? label + " torrents" : "Torrents") + "</h3>" + (data.releases.length
           ? '<div class="versions">' + data.releases.map(function (r, i) {
             var tags = r.tags.concat(filterTags(r)).map(function (x) { return '<span class="tag">' + esc(x) + "</span>"; }).join("");
             return '<button data-i="' + i + '" title="' + esc(r.why.join("\n")) + '">' + tags + "<span>" + esc(r.name) + "</span><span>" +
               [r.size ? size(r.size) : "", r.seeders != null ? plural(r.seeders, "seeder") : ""].filter(Boolean).join(" · ") + "</span></button>";
-          }).join("") + "</div>" : '<p class="empty small">No ' + esc(label) + " release passes the checks.</p>") + "</div>";
+          }).join("") + "</div>" : '<p class="empty small">No ' + esc(label ? label + " " : "") + "release passes the checks.</p>") + "</div>";
         $$("button", box).forEach(function (b) {
           b.onclick = function () { play(next.season, next.episode, { release: data.releases[+b.getAttribute("data-i")].hash }); };
         });
@@ -2012,22 +2033,29 @@
   }
 
   // ---- live sports: the day's matches with the channels that show them, and every channel ----
-  var LIVE = { day: 0, sport: "", tab: "schedule", q: "", lang: null };
+  var LIVE = { day: 0, sport: "", tab: "schedule", q: "", lang: null, timer: null };
+  function stopLiveTimer() {
+    clearInterval(LIVE.timer);
+    LIVE.timer = null;
+  }
   function liveLang(value) {
     try {
-      if (value !== undefined) localStorage.setItem("mediawan.liveLang", value);
-      return localStorage.getItem("mediawan.liveLang") || "";
+      if (value !== undefined) localStorage.setItem("media.liveLang", value);
+      return stored("liveLang") || "";
     } catch (e) { return value || ""; }
   }
   function hhmm(epoch) {
     var d = new Date(epoch * 1000);
     return (d.getHours() < 10 ? "0" : "") + d.getHours() + ":" + (d.getMinutes() < 10 ? "0" : "") + d.getMinutes();
   }
+  function channelLogo(c) {
+    return (c.logo ? '<img alt="" src="' + esc(c.logo) + '" onerror="this.style.display=\'none\';this.nextElementSibling.hidden=false">' : "") +
+      '<span class="ch-dot"' + (c.logo ? " hidden" : "") + ">" + icon("live") + "</span>";
+  }
   function channelButton(c, extra) {
-    var logo = c.logo ? '<img alt="" src="' + esc(c.logo) + '" onerror="this.remove()">' : '<span class="ch-dot">' + icon("live") + "</span>";
     var tip = c.source === "competition" ? "Carries this competition; the guide does not say which match" : c.programme || "";
-    return '<button class="ch' + (c.source === "competition" ? " maybe" : "") + '" data-ch="' + esc(c.id) + '"' + (tip ? ' title="' + esc(tip) + '"' : "") + (extra || "") + ">" +
-      logo + '<span class="ch-text"><b>' + esc(c.name) + '</b><span class="s">' + esc([c.language === "Unspecified" ? "" : c.language, c.quality === "Auto" ? "" : c.quality].filter(Boolean).join(" · ")) + "</span></span></button>";
+    return '<button class="ch' + (c.source === "competition" ? " maybe" : "") + '" data-ch="' + esc(c.id) + '" data-ch-name="' + esc(c.name) + '"' + (tip ? ' title="' + esc(tip) + '"' : "") + (extra || "") + ">" +
+      channelLogo(c) + '<span class="ch-text"><b>' + esc(c.name) + '</b><span class="s">' + esc([c.language === "Unspecified" ? "" : c.language, c.quality === "Auto" ? "" : c.quality].filter(Boolean).join(" · ")) + "</span></span></button>";
   }
   function teamLine(e) {
     if (!e.teams.length) return '<div class="ev-title">' + esc(e.title) + "</div>" + (e.subtitle ? '<div class="ev-sub">' + esc(e.subtitle) + "</div>" : "");
@@ -2051,8 +2079,9 @@
   }
   // Coming into a row of choices with the remote lands on the selected one.
   function landOnPressed(root) {
-    $$(".choice[data-row]", root).forEach(function (row) {
-      row.setAttribute("data-last", String($$("button", row).indexOf($("[aria-pressed='true']", row))));
+    $$(".choice[data-row], .toolbar[data-row]", root).forEach(function (row) {
+      var pressed = $("[aria-pressed='true']", row);
+      if (pressed || row.classList.contains("choice")) row.setAttribute("data-last", String($$("button", row).indexOf(pressed)));
     });
   }
   function dayStart(offset) {
@@ -2068,16 +2097,23 @@
 
   function viewSports(_, query, view) {
     if (query.tab) LIVE.tab = query.tab === "channels" ? "channels" : "schedule";
-    if (!CACHE["/api/live"]) paint(view, '<div class="page-head"><h1>Live sports</h1></div><div class="sk" style="height:110px;max-width:1100px;margin-bottom:10px"></div><div class="sk" style="height:110px;max-width:1100px"></div>');
+    if (!QUIET && !$("#live-body")) paint(view, '<div class="page-head"><h1>Live sports</h1></div><div class="sk" style="height:110px;max-width:1100px;margin-bottom:10px"></div><div class="sk" style="height:110px;max-width:1100px"></div>');
     return api("/api/live").then(function (st) {
       remember("/api/live", st);
-      if (!st.enabled) return paint(view, stateHtml("live", "Live TV is off", "This server has live TV turned off (LIVE_TV=false)."));
+      if (view !== VIEW) return;
+      if (!st.enabled) {
+        stopLiveTimer();
+        return paint(view, stateHtml("live", "Live TV is off", "This server has live TV turned off (LIVE_TV=false)."));
+      }
       if (!st.channels) {
+        stopLiveTimer();
         return paint(view, stateHtml("live", "No channels yet", ME.role === "admin" ? "Add your IPTV provider under Admin → Live TV, and the day's matches appear here with the channels that show them."
           : "Ask your administrator to add an IPTV provider.", ME.role === "admin" ? '<a class="btn primary" href="#/admin/live" data-autofocus>Set up live TV</a>' : ""));
       }
       var lang = LIVE.lang === null ? (LIVE.lang = liveLang()) : LIVE.lang;
-      var langs = [["", "Any language"]].concat(st.languages.filter(function (l) { return l.name !== "Unspecified"; }).map(function (l) { return [l.name, l.name + " (" + l.count + ")"]; }));
+      var validLangs = st.languages.filter(function (l) { return l.name !== "Unspecified"; });
+      if (lang && !validLangs.some(function (l) { return l.name === lang; })) lang = LIVE.lang = liveLang("");
+      var langs = [["", "Any language"]].concat(validLangs.map(function (l) { return [l.name, l.name + " (" + l.count + ")"]; }));
       var html = '<div class="page-head"><h1>Live sports</h1></div><div class="toolbar" data-row><div class="choice" id="live-tabs" style="margin:0 10px 8px 0">' +
         '<button data-tab="schedule" aria-pressed="' + (LIVE.tab === "schedule") + '">Schedule</button>' +
         '<button data-tab="channels" aria-pressed="' + (LIVE.tab === "channels") + '">Channels</button></div>' +
@@ -2086,11 +2122,13 @@
           (st.max_connections === 1 ? " · your provider allows one channel at a time" : "") + "</p>" : "") +
         '<div id="live-body"></div>';
       if (!paint(view, html)) return;
+      landOnPressed(main);
       $$("#live-tabs button").forEach(function (b) {
         b.onclick = function () {
           LIVE.tab = b.getAttribute("data-tab");
           history.replaceState(null, "", "#/sports" + (LIVE.tab === "channels" ? "?tab=channels" : ""));
           $$("#live-tabs button").forEach(function (x) { x.setAttribute("aria-pressed", String(x === b)); });
+          landOnPressed(main);
           liveBody(view);
         };
       });
@@ -2146,77 +2184,92 @@
       $("#live-events").innerHTML = html || stateHtml("live", "Nothing on the schedule" + (LIVE.sport ? " for " + LIVE.sport : ""), "Try another day, or browse every channel.",
         '<button id="to-channels">Browse channels</button>');
       landOnPressed(main);
-      $$("#live-events [data-ch]").forEach(function (b) { b.onclick = function () { watchChannel(b.getAttribute("data-ch")); }; });
+      $$("#live-events [data-ch]").forEach(function (b) { b.onclick = function () { watchChannel(b.getAttribute("data-ch"), b.getAttribute("data-ch-name")); }; });
       $$("#live-events [data-more]").forEach(function (b) {
         b.onclick = function () {
           var e = events.filter(function (x) { return x.id === b.getAttribute("data-more"); })[0];
           var row = b.parentNode;
           row.innerHTML = e.channels.map(function (c) { return channelButton(c); }).join("");
-          $$("[data-ch]", row).forEach(function (x) { x.onclick = function () { watchChannel(x.getAttribute("data-ch")); }; });
+          $$("[data-ch]", row).forEach(function (x) { x.onclick = function () { watchChannel(x.getAttribute("data-ch"), x.getAttribute("data-ch-name")); }; });
           focusEl($$("[data-ch]", row)[4] || $("[data-ch]", row));
         };
       });
       if ($("#to-channels")) $("#to-channels").onclick = function () { $('#live-tabs [data-tab="channels"]').click(); };
     }
     function load() {
-      var start = dayStart(LIVE.day), want = LIVE.day + "|" + LIVE.lang;
-      return api("/api/live/schedule?start=" + start + "&end=" + (start + 86400) + "&language=" + encodeURIComponent(LIVE.lang || "")).then(function (data) {
+      var start = dayStart(LIVE.day), end = dayStart(LIVE.day + 1), want = LIVE.day + "|" + LIVE.lang;
+      return api("/api/live/schedule?start=" + start + "&end=" + end + "&language=" + encodeURIComponent(LIVE.lang || "")).then(function (data) {
         if (view !== VIEW || LIVE.day + "|" + LIVE.lang !== want || !$("#live-events")) return;
         events = data.events;
         draw();
-      }).catch(function (err) { if ($("#live-events")) $("#live-events").innerHTML = '<p class="error">' + esc(err.message) + "</p>"; });
+      }).catch(function (err) {
+        if (view !== VIEW || LIVE.day + "|" + LIVE.lang !== want || !$("#live-events")) return;
+        $("#live-events").innerHTML = '<p class="error">' + esc(err.message) + "</p>";
+      });
     }
     // Scores and "On now" move on: refresh today's schedule every minute while it is open.
-    var timer = setInterval(function () {
-      if (view !== VIEW || !$("#live-events")) return clearInterval(timer);
-      if (LIVE.tab === "schedule" && LIVE.day === 0 && $("#player").hidden && !document.activeElement.closest(".ev-channels")) load();
+    stopLiveTimer();
+    LIVE.timer = setInterval(function () {
+      if (view !== VIEW || !$("#live-events")) return stopLiveTimer();
+      if (LIVE.tab === "schedule" && LIVE.day === 0 && $("#player").hidden && (!document.activeElement || !document.activeElement.closest(".ev-channels"))) load();
     }, 60000);
     return load();
   }
   function liveChannels(el, view) {
+    stopLiveTimer();
     el.innerHTML = '<div class="search-field">' + icon("search") + '<input id="ch-q" type="search" placeholder="Search channels: beIN, Sky Sports, Eurosport…" autocomplete="off" value="' + esc(LIVE.q) + '"></div>' +
       '<div id="ch-list" class="ch-grid"></div><div id="ch-more"></div>';
     var input = $("#ch-q"), timer = null, offset = 0;
     function row(c) {
-      return '<button class="ch-row" data-ch="' + esc(c.id) + '">' + (c.logo ? '<img alt="" src="' + esc(c.logo) + '" onerror="this.remove()">' : '<span class="ch-dot">' + icon("live") + "</span>") +
+      return '<button class="ch-row" data-ch="' + esc(c.id) + '" data-ch-name="' + esc(c.name) + '">' + channelLogo(c) +
         '<span class="ch-text"><b>' + esc(c.name) + '</b><span class="s">' + esc(c.now ? hhmm(c.now.start) + " " + c.now.title : c.group || "") + "</span>" +
         '<span class="s">' + esc([c.language === "Unspecified" ? "" : c.language, c.quality === "Auto" ? "" : c.quality].filter(Boolean).join(" · ")) + "</span></span></button>";
     }
     function load(more) {
-      var q = input.value.trim();
+      var q = input.value.trim(), wantLang = LIVE.lang || "";
       LIVE.q = q;
       if (!more) offset = 0;
-      return api("/api/live/channels?q=" + encodeURIComponent(q) + "&language=" + encodeURIComponent(LIVE.lang || "") + "&offset=" + offset + "&limit=60").then(function (data) {
-        if (view !== VIEW || input.value.trim() !== q) return;
+      var btn = more ? $("#ch-more-btn") : null;
+      if (btn) btn.disabled = true;
+      return api("/api/live/channels?q=" + encodeURIComponent(q) + "&language=" + encodeURIComponent(wantLang) + "&offset=" + offset + "&limit=60").then(function (data) {
+        if (view !== VIEW || LIVE.tab !== "channels" || !input.isConnected || input.value.trim() !== q || (LIVE.lang || "") !== wantLang) return;
         var list = $("#ch-list");
+        if (!list) return;
         if (!more) list.innerHTML = "";
         list.insertAdjacentHTML("beforeend", data.channels.map(row).join(""));
         offset += data.channels.length;
-        $$("[data-ch]", list).forEach(function (b) { b.onclick = function () { watchChannel(b.getAttribute("data-ch")); }; });
+        $$("[data-ch]", list).forEach(function (b) { b.onclick = function () { watchChannel(b.getAttribute("data-ch"), b.getAttribute("data-ch-name")); }; });
         $("#ch-more").innerHTML = offset < data.total ? '<button id="ch-more-btn">Show more channels (' + (data.total - offset) + ")</button>" : "";
         if ($("#ch-more-btn")) $("#ch-more-btn").onclick = function () { var at = offset; load(true).then(function () { focusEl($$("#ch-list [data-ch]")[at]); }); };
         if (!data.total) list.innerHTML = '<p class="empty">No channel matches' + (LIVE.lang ? " in " + esc(LIVE.lang) : "") + ".</p>";
-      }).catch(fail);
+      }).catch(function (err) {
+        if (btn && btn.isConnected) btn.disabled = false;
+        fail(err);
+      });
     }
     input.oninput = function () { clearTimeout(timer); timer = setTimeout(function () { load(); }, 250); };
     return load();
   }
-  function watchChannel(id) { Player.open({ live: { channel_id: id } }); }
+  function watchChannel(id, name) { Player.open({ live: { channel_id: id }, title: name || "" }); }
 
   // Admin → Live TV: the provider, its guide and what is streaming right now.
   function adminLive(el) {
-    if (!el) return;
+    if (!el || !el.isConnected) return;
+    if (el._livePoll) { clearTimeout(el._livePoll); el._livePoll = null; }
+    var reqToken = el._liveReq = {};
     api("/api/admin/live").then(function (d) {
-      var a = d.account, g = d.guide, html = "<h2>Live TV</h2>";
+      if (!el || !el.isConnected || el._liveReq !== reqToken) return;
+      var a = d.account, g = d.guide, hasXtream = a && a.kind === "xtream", html = "<h2>Live TV</h2>";
       if (d.channels) {
         var daysLeft = a && a.expires ? Math.ceil((a.expires * 1000 - Date.now()) / 86400000) : null;
         html += '<div class="stats"><span class="stat"><b>' + d.channels + '</b>channels</span><span class="stat"><b>' + g.channels + '</b>with a TV guide</span>' +
           '<span class="stat"><b>' + d.max_connections + "</b>at a time</span></div>" +
           "<p>" + esc(d.name || "Channels") + (d.imported ? ' <span class="muted small">imported ' + new Date(d.imported).toLocaleDateString() + "</span>" : "") + "</p>" +
-          (a && a.kind === "xtream" ? "<p>Provider <b>" + esc(a.server) + "</b>: " + (a.active ? '<span class="good">active</span>' : '<span class="error">' + esc(a.status) + "</span>") +
+          (hasXtream ? "<p>Provider <b>" + esc(a.server) + "</b>: " + (a.active ? '<span class="good">active</span>' : '<span class="error">' + esc(a.status) + (a.error ? " — " + esc(a.error) : "") + "</span>") +
             (a.expires ? " · subscription ends " + new Date(a.expires * 1000).toLocaleDateString() +
               (daysLeft !== null && daysLeft <= 14 ? ' <span class="error">(' + (daysLeft <= 0 ? "expired" : daysLeft + " days left") + ")</span>" : "") : "") +
-            (a.max_connections ? " · " + a.max_connections + " connection" + (a.max_connections === 1 ? "" : "s") + " allowed" : "") + "</p>" : "") +
+            (a.max_connections ? " · " + a.max_connections + " connection" + (a.max_connections === 1 ? "" : "s") + " allowed" : "") +
+            (typeof a.active_connections === "number" ? (a.max_connections ? " (" + a.active_connections + " in use)" : " · " + a.active_connections + " active") : "") + "</p>" : "") +
           '<form id="live-conn" class="inline-form"><label>Channels at a time <input name="n" type="number" min="1" max="20" value="' + d.max_connections + '"></label> <button>Save</button></form>' +
           "<h3>TV guides</h3>" + (g.sources.length ? '<div class="table-wrap"><table>' + g.sources.map(function (s) {
             return '<tr><td class="path">' + esc(s.url) + "</td><td>" + (s.ok ? s.channels + " channels" : '<span class="error">' + esc(s.error) + "</span>") + "</td></tr>";
@@ -2232,48 +2285,80 @@
       }
       html += "<h3>" + (d.channels ? "Import again (replaces the list)" : "Import channels") + '</h3><form id="live-xtream"><div class="form-grid">' +
         '<label>Server<input name="server" placeholder="http://provider.example:8080" required></label>' +
-        '<label>Username<input name="username" autocomplete="off" required></label><label>Password<input name="password" type="password" autocomplete="new-password" required></label></div>' +
+        '<label>Username<input name="username" autocomplete="off" required></label><label>Password<input name="password" type="password" autocomplete="new-password"' +
+        (hasXtream ? ' placeholder="Leave blank to keep saved password"' : " required") + "></label></div>" +
         '<label class="check"><input type="checkbox" name="everything"> All channels, not only sports</label> <button class="primary">Import from Xtream Codes</button> <span class="error"></span></form>' +
         '<form id="live-m3u" style="margin-top:16px"><label>Or an M3U playlist file<input type="file" name="file" accept=".m3u,.m3u8,audio/x-mpegurl,application/vnd.apple.mpegurl,text/plain"></label> <button>Import playlist</button> <span class="error"></span></form>' +
         '<p class="small muted">Saved on the server in ' + esc(d.folder) + "; the browser never sees channel addresses or the provider password.</p>";
       el.innerHTML = html;
       el.className = "box";
-      if ($("#live-guide")) $("#live-guide").onclick = function () {
+      if (d.channels && g.running) {
+        el._liveGuideRunning = true;
+        el._livePoll = setTimeout(function () { if (el.isConnected) adminLive(el); }, 4000);
+      } else if (el._liveGuideRunning) {
+        el._liveGuideRunning = false;
+        delete CACHE["/api/live"];
+      }
+      var guideBtn = $("#live-guide", el);
+      if (guideBtn) guideBtn.onclick = function () {
         var button = this;
         button.disabled = true;
         api("/api/admin/live/guide", { method: "POST" }).then(function () {
+          delete CACHE["/api/live"];
+          el._liveGuideRunning = true;
           toast("Refreshing the TV guides…");
-          setTimeout(function () { adminLive(el); }, 10000);
+          if (el._livePoll) clearTimeout(el._livePoll);
+          el._livePoll = setTimeout(function () { if (el.isConnected) adminLive(el); }, 1500);
         }).catch(function (err) { button.disabled = false; fail(err); });
       };
-      if ($("#live-conn")) $("#live-conn").onsubmit = function (e) {
+      var connForm = $("#live-conn", el);
+      if (connForm) connForm.onsubmit = function (e) {
         e.preventDefault();
-        api("/api/admin/live/settings", { method: "POST", body: { max_connections: +e.target.elements.n.value } }).then(function () { toast("Saved"); adminLive(el); }).catch(fail);
+        api("/api/admin/live/settings", { method: "POST", body: { max_connections: +e.target.elements.n.value } }).then(function () {
+          delete CACHE["/api/live"];
+          toast("Saved");
+          adminLive(el);
+        }).catch(fail);
       };
       $$("[data-end]", el).forEach(function (b) {
-        b.onclick = function () { api("/api/admin/live/streams/" + b.getAttribute("data-end"), { method: "DELETE" }).then(function () { adminLive(el); }).catch(fail); };
+        b.onclick = function () {
+          api("/api/admin/live/streams/" + b.getAttribute("data-end"), { method: "DELETE" }).then(function () {
+            delete CACHE["/api/live"];
+            adminLive(el);
+          }).catch(fail);
+        };
       });
-      $("#live-xtream").onsubmit = function (e) {
+      $("#live-xtream", el).onsubmit = function (e) {
         e.preventDefault();
         var f = e.target.elements, err = $(".error", e.target), btn = $("button", e.target);
         err.textContent = ""; btn.disabled = true; btn.textContent = "Importing…";
         api("/api/admin/live/xtream", { method: "POST", body: { server: f.server.value, username: f.username.value, password: f.password.value, everything: f.everything.checked } })
-          .then(function (r) { toast("Imported " + r.channels + " channels. Fetching the TV guides…"); adminLive(el); })
+          .then(function (r) { delete CACHE["/api/live"]; el._liveGuideRunning = true; toast("Imported " + r.channels + " channels. Fetching the TV guides…"); adminLive(el); })
           .catch(function (x) { err.textContent = x.message; btn.disabled = false; btn.textContent = "Import from Xtream Codes"; });
       };
-      $("#live-m3u").onsubmit = function (e) {
+      $("#live-m3u", el).onsubmit = function (e) {
         e.preventDefault();
-        var file = e.target.elements.file.files[0], err = $(".error", e.target);
+        var file = e.target.elements.file.files[0], err = $(".error", e.target), btn = $("button", e.target);
+        err.textContent = "";
         if (!file) { err.textContent = "Choose a playlist file first"; return; }
+        btn.disabled = true; btn.textContent = "Importing…";
         var reader = new FileReader();
+        reader.onerror = function () {
+          err.textContent = "Could not read playlist file";
+          btn.disabled = false; btn.textContent = "Import playlist";
+        };
         reader.onload = function () {
           api("/api/admin/live/m3u", { method: "POST", body: { text: reader.result, name: file.name.replace(/\.[^.]+$/, "") } })
-            .then(function (r) { toast("Imported " + r.channels + " channels"); adminLive(el); })
-            .catch(function (x) { err.textContent = x.message; });
+            .then(function (r) { delete CACHE["/api/live"]; toast("Imported " + r.channels + " channels"); adminLive(el); })
+            .catch(function (x) { err.textContent = x.message; btn.disabled = false; btn.textContent = "Import playlist"; });
         };
         reader.readAsText(file);
       };
-    }).catch(function (err) { el.innerHTML = '<h2>Live TV</h2><p class="error">' + esc(err.message) + "</p>"; el.className = "box"; });
+    }).catch(function (err) {
+      if (!el || !el.isConnected || el._liveReq !== reqToken) return;
+      el.innerHTML = '<h2>Live TV</h2><p class="error">' + esc(err.message) + "</p>";
+      el.className = "box";
+    });
   }
 
   // ---- sign in -------------------------------------------------------------------------
@@ -2285,7 +2370,7 @@
     if (!$("#player").hidden) Player.close();
     api("/api/status").then(function (status) {
       var setup = status.setup;
-      main.innerHTML = '<div class="auth-wrap"><form class="auth" id="auth"><div class="logo">' + icon("logo") + "<b>Mediawan</b></div><h1>" + (setup ? "Welcome" : "Sign in") + "</h1>" +
+      main.innerHTML = '<div class="auth-wrap"><form class="auth" id="auth"><div class="logo">' + icon("logo") + "<b>Media</b></div><h1>" + (setup ? "Welcome" : "Sign in") + "</h1>" +
         (setup ? '<p class="muted">Create the administrator account to get started.</p><label>Name<input name="name" value="Administrator"></label>' : '<p class="muted">Your films and shows, everywhere.</p>') +
         '<label>Email<input name="email" type="email" autocomplete="username" required data-autofocus></label>' +
         '<label>Password<input name="password" type="password" autocomplete="' + (setup ? "new-password" : "current-password") + '" required' + (setup ? ' minlength="10"' : "") + "></label>" +
@@ -2325,6 +2410,7 @@
       document.body.classList.remove("bare");
       main.innerHTML = "";
       $("#admin-link").hidden = me.role !== "admin";
+      if ($("#sports-link")) $("#sports-link").hidden = me.live_tv === false;
       var avatar = $("#account-initial");
       avatar.textContent = initials(me.name);
       avatar.style.setProperty("--hue", hue(me.name));
@@ -2337,6 +2423,7 @@
   var Player = (function () {
     var video = $("#video"), root = $("#player"), panel = $("#p-panel");
     var hls = null, state = {}, uiTimer = null, reportTimer = null, cueTimer = null, pingTimer = null;
+    var leaving = Promise.resolve();
 
     function caps() {
       var ms = window.MediaSource, mse = function (type) { try { return !!(ms && ms.isTypeSupported(type)); } catch (e) { return false; } };
@@ -2376,17 +2463,23 @@
       var info = state.info;
       if (!info || !info.live) return;
       api("/api/live/streams/" + info.live.stream + "/ping", { method: "POST", body: { client: CLIENT } }).then(function (r) {
-        if (state.info === info) liveSub(r.programme);
+        if (state.info !== info || root.hidden) return;
+        if (r.error) {
+          clearInterval(pingTimer); pingTimer = null;
+          escalate("network", r.error);
+          return;
+        }
+        liveSub(r.programme);
       }).catch(function (err) {
         if (state.info !== info || root.hidden) return;
         toast(err.message || "The channel stopped", $("#p-toast"));
-        clearInterval(pingTimer);
+        clearInterval(pingTimer); pingTimer = null;
       });
     }
     var MODES = { direct: "Direct play", remux: "Direct stream", transcode: "Converting", online: "Online stream", live: "Live" };
     function modeText(info) {
       var text = MODES[info.mode] || info.mode || "";
-      if (info.mode === "transcode" && info.hwaccel && info.hwaccel !== "none") text += " · " + info.hwaccel;
+      if ((info.mode === "transcode" || info.mode === "live") && info.hwaccel && info.hwaccel !== "none") text += " · " + info.hwaccel;
       if (info.torrent) text = "Torrent " + info.torrent.label + " · " + text;
       if (state.maxHeight) text += " · up to " + state.maxHeight + "p";
       return text;
@@ -2397,6 +2490,7 @@
       closeModal();
       state = { request: request, queue: request.queue || null, tries: 0 };
       root.hidden = false;
+      root.classList.toggle("live", !!request.live);
       layers.push(root);
       document.body.style.overflow = "hidden";
       $("#p-title").textContent = request.title || ""; // known at once for online titles
@@ -2406,6 +2500,7 @@
       $("#p-duration").textContent = "";
       $("#p-progress").style.width = $("#p-buffer").style.width = "0";
       showUi();
+      setTimeout(function () { if (!root.hidden && !state.info && !root.classList.contains("failed")) focusEl($("#p-close")); }, 20);
       load({ item_id: request.item_id, online: request.online, torrent: request.torrent, live: request.live, start: request.start });
     }
 
@@ -2420,19 +2515,27 @@
       return load(opts);
     }
 
+    var CANCELLED = { cancelled: true, message: "" };
     function load(opts) {
+      var token = state.loadToken = {};
       $("#spinner").hidden = false;
       $("#p-skip").hidden = true;
       root.classList.add("paused");
       root.classList.remove("failed");
+      root.classList.toggle("live", !!opts.live);
+      state.reconnecting = false;
+      state.hlsRetries = 0;
       hideStatus();
       cancelSeek();
-      stopStream(true);
+      var stopped = stopStream(true);
       var request;
       if (opts.torrent) {
-        request = torrentPlay(opts);
+        request = torrentPlay(opts, token);
       } else if (opts.live) {
-        request = api("/api/live/watch", { method: "POST", body: { channel_id: opts.live.channel_id, client: CLIENT, tv: TV } });
+        request = stopped.then(function () {
+          if (root.hidden || state.loadToken !== token) return Promise.reject(CANCELLED);
+          return api("/api/live/watch", { method: "POST", body: { channel_id: opts.live.channel_id, client: CLIENT, tv: TV } });
+        });
       } else if (opts.online) {
         var o = { anilist_id: opts.online.anilist_id, episode: opts.online.episode, lang: opts.online.lang };
         if (opts.start !== undefined && opts.start !== null) o.start = opts.start;
@@ -2446,9 +2549,14 @@
         request = api("/api/play", { method: "POST", body: body });
       }
       return request.then(function (info) {
-        if (root.hidden) {
-          if (info.session) api("/api/sessions/" + info.session, { method: "DELETE" });
+        if (root.hidden || state.loadToken !== token) {
+          if (info.session) api("/api/sessions/" + info.session, { method: "DELETE" }).catch(function () {});
           if (info.torrent) api("/api/torrent/streams/" + info.torrent.stream, { method: "DELETE" }).catch(function () {});
+          if (info.live) {
+            leaving = leaving.then(function () {
+              return api("/api/live/streams/" + info.live.stream + "?client=" + encodeURIComponent(CLIENT), { method: "DELETE" });
+            }).catch(function () {});
+          }
           return;
         }
         hideStatus();
@@ -2492,16 +2600,17 @@
         showUi();
         setTimeout(function () { focusEl($("#p-play")); }, 50);
       }).catch(function (err) {
-        if (err.cancelled || root.hidden) return;
+        if (err.cancelled || root.hidden || state.loadToken !== token) return;
         $("#spinner").hidden = true;
-        if (opts.torrent) showFailure(err, opts); else toast(err.message, $("#p-toast"));
+        if (opts.torrent) showFailure(err, opts);
+        else if (opts.live) showLiveFailure(err, opts);
+        else toast(err.message, $("#p-toast"));
       });
     }
 
     // ---- torrent streams: prepare (or claim the warm one), show progress, then play ------
-    var CANCELLED = { cancelled: true, message: "" };
-    function torrentPlay(opts) {
-      var t = opts.torrent, token = state.loadToken = {};
+    function torrentPlay(opts, token) {
+      var t = opts.torrent;
       state.qualities = state.qualities || null;
       if (!state.qualities || state.qualitiesFor !== t.id + t.season + "." + t.episode) {
         state.qualitiesFor = t.id + t.season + "." + t.episode;
@@ -2608,6 +2717,19 @@
       $("#ps-back").onclick = close;
       setTimeout(function () { focusEl($("#ps-retry")); }, 30);
     }
+    function showLiveFailure(err, opts) {
+      var el = $("#p-status");
+      el.innerHTML = '<div class="state-icon">' + icon("alert") + "</div><h2>This channel could not be played</h2>" +
+        "<p>" + esc(err.message || "Could not start playback") + '</p><div class="actions" data-row>' +
+        '<button class="primary" id="ps-retry">' + icon("refresh") + 'Try again</button>' +
+        '<button class="ghost" id="ps-back">Back</button></div>';
+      el.classList.add("fail");
+      el.hidden = false;
+      root.classList.add("failed");
+      $("#ps-retry").onclick = function () { state.tries = 0; load(opts); };
+      $("#ps-back").onclick = close;
+      setTimeout(function () { focusEl($("#ps-retry")); }, 30);
+    }
     // While a torrent stream waits for data, say why and how it is going.
     function bufferStatus() {
       var info = state.info;
@@ -2641,6 +2763,11 @@
         hls.on(Hls.Events.ERROR, function (_, data) {
           if (!data.fatal) return;
           if (data.type === Hls.ErrorTypes.MEDIA_ERROR && state.tries < 1) { state.tries++; hls.recoverMediaError(); return; }
+          if (isLive() && data.type === Hls.ErrorTypes.NETWORK_ERROR && (state.hlsRetries || 0) < 2) {
+            state.hlsRetries = (state.hlsRetries || 0) + 1;
+            hls.startLoad();
+            return;
+          }
           escalate(data.type === Hls.ErrorTypes.MEDIA_ERROR ? "decode" : "network");
         });
         hls.loadSource(url);
@@ -2649,20 +2776,25 @@
         video.src = url; // direct play, or Safari's native HLS
         if (seekTo) video.addEventListener("loadedmetadata", function once() { video.removeEventListener("loadedmetadata", once); video.currentTime = seekTo; });
       }
-      var playing = video.play();
-      if (playing && playing.catch) playing.catch(function () { showUi(); });
+      playVideo();
     }
 
-    function escalate(reason) {
+    function escalate(reason, detail) {
       var mode = state.info && state.info.mode;
       if (mode === "live") { // the provider dropped: join the channel again, a few times
+        if (state.reconnecting) return;
+        clearInterval(pingTimer); pingTimer = null;
         if (state.tries < 4) {
+          var token = state.loadToken;
           state.tries++;
+          state.reconnecting = true;
           toast("Reconnecting to the channel…", $("#p-toast"));
-          setTimeout(function () { if (!root.hidden && isLive()) again({}); }, 1500);
+          setTimeout(function () { if (!root.hidden && isLive() && state.loadToken === token) again({}); }, 1500);
         } else {
+          var retryOpts = { live: { channel_id: state.info.live.channel.id } };
+          stopStream(true);
           $("#spinner").hidden = true;
-          toast("The channel stopped responding. Try another one.", $("#p-toast"));
+          showLiveFailure(new Error(detail || "The channel stopped responding. Try another one."), retryOpts);
         }
         return;
       }
@@ -2677,14 +2809,19 @@
     }
 
     function stopStream(keepUi) {
+      clearInterval(pingTimer); pingTimer = null;
       if (hls) { hls.destroy(); hls = null; }
       video.removeAttribute("src");
       try { video.load(); } catch (e) { /* ignore */ }
-      if (state.info && state.info.session) api("/api/sessions/" + state.info.session, { method: "DELETE" }).catch(function () {});
-      if (state.info && state.info.live) {
-        api("/api/live/streams/" + state.info.live.stream + "?client=" + encodeURIComponent(CLIENT), { method: "DELETE" }).catch(function () {});
+      var old = state.info;
+      state.info = null;
+      if (old && old.session) api("/api/sessions/" + old.session, { method: "DELETE" }).catch(function () {});
+      if (old && old.live) {
+        var liveUrl = "/api/live/streams/" + old.live.stream + "?client=" + encodeURIComponent(CLIENT);
+        leaving = leaving.then(function () { return api(liveUrl, { method: "DELETE" }); }).catch(function () {});
       }
       if (!keepUi) $("#captions").innerHTML = "";
+      return leaving;
     }
 
     function report() {
@@ -2715,20 +2852,19 @@
       var info = state.info;
       var done = report();
       clearInterval(reportTimer); clearInterval(cueTimer); clearInterval(pingTimer);
-      stopStream();
+      var left = stopStream();
       hideStatus();
-      root.classList.remove("failed");
       if (state.torrentStream) api("/api/torrent/streams/" + state.torrentStream, { method: "DELETE" }).catch(function () {});
       state = {};
       panel.hidden = true;
       panel.removeAttribute("data-kind");
       root.hidden = true;
-      root.classList.remove("ui", "sheet");
+      root.classList.remove("ui", "sheet", "live", "failed");
       layers = layers.filter(function (l) { return l !== root && l !== panel; });
       document.body.style.overflow = "";
       exitFullscreen();
       // Redraw the page underneath in place, so progress and watched marks are current.
-      if (info) done.then(function () { if (!$("#player").hidden) return; refresh(); });
+      if (info) Promise.all([done, left]).then(function () { if (!$("#player").hidden) return; refresh(); });
     }
 
     function seekTo(target) {
@@ -3051,7 +3187,11 @@
       clearTimeout(uiTimer);
       uiTimer = setTimeout(function () { if (!video.paused && panel.hidden && pending === null) root.classList.remove("ui"); }, 4000);
     }
-    function togglePlay() { if (video.paused) video.play(); else video.pause(); showUi(); }
+    function playVideo() {
+      var p = video.play();
+      if (p && p.catch) p.catch(function () { showUi(); });
+    }
+    function togglePlay() { if (video.paused) playVideo(); else video.pause(); showUi(); }
 
     // Full screen (browsers; TVs are always full screen).
     var fsEl = root.requestFullscreen ? "requestFullscreen" : root.webkitRequestFullscreen ? "webkitRequestFullscreen" : null;
@@ -3122,7 +3262,7 @@
         return true;
       }
       if (name === "playpause") { togglePlay(); return true; }
-      if (name === "play") { video.play(); showUi(); return true; }
+      if (name === "play") { playVideo(); showUi(); return true; }
       if (name === "pause") { video.pause(); showUi(); return true; }
       if (name === "stop") { close(); return true; }
       if (name === "ff") { seekTo(absolute() + 30); showUi(); return true; }
@@ -3192,7 +3332,13 @@
       $("#p-buffer").style.left = d ? (100 * state.offset) / d + "%" : "0";
       $("#p-buffer").style.width = d ? Math.min(100, (100 * end) / d) + "%" : "0";
     });
-    video.addEventListener("playing", function () { $("#spinner").hidden = true; root.classList.remove("paused"); showUi(); if (state.info && state.info.torrent) hideStatus(); });
+    video.addEventListener("playing", function () {
+      $("#spinner").hidden = true;
+      root.classList.remove("paused");
+      showUi();
+      if (state.info && state.info.torrent) hideStatus();
+      if (isLive()) { state.tries = 0; state.hlsRetries = 0; state.reconnecting = false; }
+    });
     video.addEventListener("pause", function () { root.classList.add("paused"); showUi(); report(); });
     video.addEventListener("waiting", function () {
       $("#spinner").hidden = false;
@@ -3200,6 +3346,7 @@
     });
     video.addEventListener("canplay", function () { $("#spinner").hidden = true; if (state.info && state.info.torrent) hideStatus(); });
     video.addEventListener("ended", function () {
+      if (isLive()) { escalate("network"); return; }
       report().then(function () {
         var auto = state.info && state.info.preferences && state.info.preferences.autoplay_next;
         if (state.queue || (auto && state.info.next)) next(); else close();
@@ -3232,9 +3379,19 @@
     });
     $("#p-seek").addEventListener("mouseleave", function () { if (pending === null) $("#p-bubble").hidden = true; });
 
+    window.addEventListener("pagehide", function () {
+      if (state.info && state.info.live) {
+        try {
+          fetch("/api/live/streams/" + state.info.live.stream + "?client=" + encodeURIComponent(CLIENT), {
+            method: "DELETE", keepalive: true, credentials: "same-origin"
+          });
+        } catch (e) { /* ignore */ }
+      }
+    });
+
     return { open: open, close: close, key: key, caps: caps };
   })();
-  window.MediawanPlayer = Player;
+  window.MediaPlayer = Player;
 
   start();
 })();

@@ -286,6 +286,74 @@ class Library:
             return 0.0
         return row["position"]
 
+    # ---- films that are also online (the watch pages, catalog.py) -------------------------
+
+    def movie_item(self, imdb_id: str) -> dict | None:
+        """The library's own copy of a film, by IMDb id: {"title_id", "item_id"}. A copy saved by
+        downloads.py is also found by its file name, which covers the time before its title is
+        matched (and a title matched to something else)."""
+        found = self.db.one(
+            "SELECT t.id title_id, i.id item_id FROM titles t JOIN items i ON i.title_id=t.id "
+            "WHERE t.kind='movie' AND t.imdb_id=? "
+            "AND EXISTS (SELECT 1 FROM files f WHERE f.item_id=i.id AND f.missing=0) ORDER BY t.id LIMIT 1",
+            imdb_id,
+        )
+        if found:
+            return found
+        saved = self.db.one(
+            "SELECT path FROM downloads WHERE imdb_id=? AND kind='movie' AND state='done' AND path IS NOT NULL",
+            imdb_id,
+        )
+        if not saved:
+            return None
+        # The same file is mounted at one path for downloads and another for the library, so
+        # only its own folder and name are compared.
+        tail = "/" + "/".join(saved["path"].replace("\\", "/").split("/")[-2:])
+        return self.db.one(
+            "SELECT t.id title_id, i.id item_id FROM files f JOIN items i ON i.id=f.item_id "
+            "JOIN titles t ON t.id=i.title_id WHERE t.kind='movie' AND f.missing=0 "
+            "AND substr(replace(f.path, '\\', '/'), -length(?))=? ORDER BY t.id LIMIT 1",
+            tail,
+            tail,
+        )
+
+    def adopt_progress(self, user_id: int, item_id: int, streamed: dict | None):
+        """Carry a viewer's place in a film they were streaming (a watch_history row) over to the
+        library's copy, unless they have played that copy since."""
+        if not streamed:
+            return
+        mine = self.db.one("SELECT played_at FROM history WHERE user_id=? AND item_id=?", user_id, item_id)
+        if mine and mine["played_at"] >= streamed["played_at"]:
+            return
+        self.db.run(
+            "INSERT INTO history(user_id, item_id, position, duration, completed, played_at) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id, item_id) DO UPDATE SET "
+            "position=excluded.position, duration=excluded.duration, "
+            "completed=excluded.completed, played_at=excluded.played_at",
+            user_id,
+            item_id,
+            streamed["position"],
+            streamed["duration"],
+            streamed["completed"],
+            streamed["played_at"],
+        )
+
+    def adopt_streamed(self, user_id: int, limit: int = 100) -> set[str]:
+        """The IMDb ids of the films this viewer streamed lately that the library now holds, with
+        their place carried over: from here on they continue from the library."""
+        rows = self.db.all(
+            "SELECT * FROM watch_history WHERE user_id=? AND kind='movie' ORDER BY played_at DESC LIMIT ?",
+            user_id,
+            limit,
+        )
+        held = set()
+        for row in rows:
+            copy = self.movie_item(row["imdb_id"])
+            if copy:
+                self.adopt_progress(user_id, copy["item_id"], row)
+                held.add(row["imdb_id"])
+        return held
+
     def next_item(self, item_id: int) -> dict | None:
         """The episode after this one, skipping episodes without a playable file."""
         item = self.db.one("SELECT * FROM items WHERE id=?", item_id)

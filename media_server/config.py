@@ -4,14 +4,41 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+DEFAULT_DATABASE = "data/media.sqlite"
+# The database's name before the app was renamed from Mediawan to Media.
+LEGACY_DATABASE = "mediawan.sqlite"
+
+
+def _database(env) -> Path:
+    """MEDIA_DB, else the older MEDIAWAN_DB, else data/media.sqlite.
+
+    An install from before the rename keeps its database where it is: when the chosen file is
+    named media.sqlite, does not exist yet, and a mediawan.sqlite sits beside it, that old file
+    is used in place. Nothing is moved, so an older image still finds it after a rollback.
+    """
+    path = Path(env.get("MEDIA_DB") or env.get("MEDIAWAN_DB") or DEFAULT_DATABASE).resolve()
+    legacy = path.with_name(LEGACY_DATABASE)
+    if path.name == Path(DEFAULT_DATABASE).name and not path.exists() and legacy.exists():
+        return legacy
+    return path
+
 
 def _paths(value: str) -> list[Path]:
     return [Path(p).resolve() for p in value.split(os.pathsep) if p.strip()]
 
 
+def _guides(value: str | None) -> list[str] | None:
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if raw.lower() in ("none", "false", "off"):
+        return []
+    return [u.strip() for u in raw.split(",") if u.strip()]
+
+
 @dataclass
 class Config:
-    database: Path = Path("data/mediawan.sqlite")
+    database: Path = Path(DEFAULT_DATABASE)
     runtime: Path = Path(".runtime")
     library_roots: list[Path] = field(default_factory=list)
     admin_email: str = ""
@@ -60,7 +87,7 @@ class Config:
     def from_env(cls, env: dict | None = None) -> "Config":
         env = os.environ if env is None else env
         return cls(
-            database=Path(env.get("MEDIAWAN_DB", "data/mediawan.sqlite")).resolve(),
+            database=_database(env),
             runtime=Path(env.get("TRANSCODE_DIR", ".runtime")).resolve(),
             library_roots=_paths(env.get("LIBRARY_ROOTS", "")),
             admin_email=env.get("ADMIN_EMAIL", ""),
@@ -97,11 +124,11 @@ class Config:
             translate_url=env.get("TRANSLATE_URL", ""),
             translate_api_key=env.get("TRANSLATE_API_KEY", ""),
             live_tv=env.get("LIVE_TV", "true") != "false",
-            live_dir=Path(env["LIVE_TV_DIR"]).resolve() if env.get("LIVE_TV_DIR") else None,
-            live_guides=(
-                [u.strip() for u in env["LIVE_GUIDES"].split(",") if u.strip()]
-                if "LIVE_GUIDES" in env
+            live_dir=(
+                Path(env["LIVE_TV_DIR"].strip()).resolve()
+                if (env.get("LIVE_TV_DIR") or "").strip()
                 else None
             ),
+            live_guides=_guides(env.get("LIVE_GUIDES")),
             live_fixtures=env.get("LIVE_FIXTURES", "true") != "false",
         )
